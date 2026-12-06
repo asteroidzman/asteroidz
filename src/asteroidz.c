@@ -615,6 +615,7 @@ struct Client {
 	struct wlr_box ov_clip;         /* overview big-area surface crop (viewport) */
 	bool ov_clip_active;            /* ov_clip should override the ov_live clip */
 	bool ov_crop_set; /* a source-box crop is applied and must be cleared later */
+	BufferData ov_effect; /* last ov_live effect pass, re-applied per frame */
 	struct wl_list link;
 	struct wl_list flink;
 	struct wl_list fadeout_link;
@@ -12716,6 +12717,7 @@ void overview_restore(Client *c, const Arg *arg) {
 		c->ov_snap_buf = NULL;
 	}
 	c->ov_clip_active = false;
+	c->ov_effect.ov_live = false;
 	c->isfloating = c->overview_isfloatingbak;
 	/* undo the overview reparent: send floating windows back to their layer */
 	if (c->isfloating && c->scene)

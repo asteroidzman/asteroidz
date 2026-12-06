@@ -1843,6 +1843,10 @@ void client_apply_clip(Client *c, float factor) {
 		c->ov_crop_set = false;
 	}
 
+	if (ov_live) {
+		c->ov_effect = buffer_data;
+		c->ov_effect.crop_clear = false; /* a one-shot, never replayed */
+	}
 	buffer_set_effect(c, buffer_data);
 }
 
@@ -3748,6 +3752,16 @@ bool client_draw_frame(Client *c, uint64_t sample_ns) {
 	}
 
 	if (!c->need_output_flush) {
+		/* Every commit makes the scene reset that surface's destination to
+		 * its natural size, undoing the overview's down-scale. A toplevel
+		 * commit re-runs resize() and comes back through the flush; a desync
+		 * SUBSURFACE commit never reaches commitnotify. Firefox's page content
+		 * is one: on a monocle tag the hidden window repaints once the exposé
+		 * shows it, after the only effect pass, and drew at full size over
+		 * its neighbours. Re-apply the pass on every drawn overview frame;
+		 * the setters are no-ops when nothing was reset. */
+		if (c->mon && c->mon->isoverview && c->ov_effect.ov_live)
+			buffer_set_effect(c, c->ov_effect);
 		return client_apply_focus_opacity(c, sample_ns);
 	}
 
