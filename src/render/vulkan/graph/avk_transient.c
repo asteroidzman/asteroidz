@@ -304,11 +304,22 @@ struct avk_image *avk_transient_acquire(struct avk_transient_pool *pool,
 	return image;
 }
 
+void avk_transient_release(struct avk_transient_pool *pool,
+		const struct avk_image *image) {
+	for (uint32_t i = 0; i < pool->len; i++) {
+		if (pool->entries[i].image == image) {
+			pool->entries[i].in_use = false;
+			return;
+		}
+	}
+}
+
 void avk_transient_release_frame(struct avk_transient_pool *pool,
 		uint64_t timeline_value) {
 	for (uint32_t i = 0; i < pool->len; i++) {
 		struct avk_transient_entry *e = &pool->entries[i];
-		if (!e->in_use) {
+		/* Acquired this frame, including anything given back during it. */
+		if (!e->in_use && e->last_frame != pool->frame) {
 			continue;
 		}
 		e->in_use = false;

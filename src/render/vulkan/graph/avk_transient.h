@@ -197,6 +197,16 @@ struct avk_image *avk_transient_acquire(struct avk_transient_pool *pool,
 	VkFormat format, uint32_t width, uint32_t height, VkImageUsageFlags usage);
 
 /*
+ * Done with within this frame: a LATER pass of the same frame may be handed it.
+ *
+ * Only for an image whose every use is already declared. The graph resolves the
+ * second acquire to the same resource, so its barriers order the two users;
+ * avk_transient_release_frame() still stamps it for the frames after.
+ */
+void avk_transient_release(struct avk_transient_pool *pool,
+	const struct avk_image *image);
+
+/*
  * Every image acquired since the last call becomes reusable once the GPU passes
  * `timeline_value`. Call once per frame, after submitting.
  *

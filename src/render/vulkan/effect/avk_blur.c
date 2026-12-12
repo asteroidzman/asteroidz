@@ -710,6 +710,12 @@ bool avk_blur_declare(struct avk_graph *graph, struct avk_transient_pool *pool,
 		if (stats) { stats->passes++; }
 	}
 
+	/* Every pass that touches a level is declared, so the next chain in this
+	 * frame may have them: N chains then hold one set between them, not N. */
+	for (uint32_t i = 1; i <= levels; i++) {
+		avk_transient_release(pool, level_img[i]);
+	}
+
 	if (stats) { stats->chains++; }
 	return true;
 }

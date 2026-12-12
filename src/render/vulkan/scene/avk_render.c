@@ -2386,8 +2386,28 @@ uint64_t avk_render_frame(struct avk_renderer *renderer,
 	pixman_region32_t demand;
 	pixman_region32_init(&demand);
 	pixman_region32_copy(&demand, &frame_damage);
-	for (size_t s = slot_len; s-- > 0; ) {
-		struct az_blur_slot *slot = &slots[s];
+	/*
+	 * EVERY COMMAND, not only the blurs, because an opaque one ENDS demand.
+	 *
+	 * At index i, `demand` is what the output and every blur above i still want
+	 * from the commands at or below i. All of those segments draw command i, so
+	 * where it is opaque none of them can see anything lower -- a blur's own
+	 * capture included, since the demand it added came from above i too. A blur
+	 * covered that way is never sampled and needs no prefix replay and no
+	 * chain, which is what a fullscreen window does to every panel behind it.
+	 */
+	size_t s = slot_len;
+	for (size_t i = slot_len > 0 ? scene->len : 0; i-- > 0 && s > 0; ) {
+		pixman_region32_t op;
+		if (az_cmd_opaque_region(renderer, &scene->cmds[i], &scene_bounds,
+				&op)) {
+			pixman_region32_subtract(&demand, &demand, &op);
+			pixman_region32_fini(&op);
+		}
+		if (slots[s - 1].index != i) {
+			continue;
+		}
+		struct az_blur_slot *slot = &slots[--s];
 		struct avk_blur_damage *d = &slot->damage;
 
 		pixman_region32_intersect(&d->result_region, &demand, &d->write);
