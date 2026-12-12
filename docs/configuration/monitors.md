@@ -286,7 +286,10 @@ There are two ways to be refused, and only one of them can be predicted.
 
 - The backend's **test** rejects the state — a modeset, a format change, a
   backend with no immediate flips. Asteroidz sees this before committing and
-  commits synced.
+  commits synced. A fullscreen game handed straight to the display is one
+  case: its first torn flip would replace a composited buffer and is refused,
+  so that one frame goes synced, and every flip after it tears from the
+  game's own buffer.
 - The **commit** is rejected with `EBUSY`, on a state the test had just
   accepted. The kernel's async check also asks whether the previous flip on
   that plane has finished in hardware, and a torn frame is submitted without

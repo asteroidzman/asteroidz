@@ -154,6 +154,18 @@ void apply_tear_state(Monitor *m) {
 	enum az_scanout_verdict sv = AZ_SCANOUT_NOT_EVALUATED;
 	struct az_scanout_release release = {0};
 	bool scanned_out = az_scanout_try(m, &state, &sv, &release);
+	/* A torn flip cannot be the one that first puts the client's buffer on
+	 * the plane: with a composited buffer there, KMS refused every torn
+	 * scanout test (45k on DP-1, gamescope at 138 fps) while a synced flip of
+	 * the same buffer was accepted, and nothing else ever made that synced
+	 * flip -- so the output composited every torn frame for good. Retry this
+	 * frame synced; the ones after it tear from the client's own buffer. */
+	if (!scanned_out && sv == AZ_SCANOUT_KMS_REFUSED && state.tearing_page_flip) {
+		state.tearing_page_flip = false;
+		scanned_out = az_scanout_try(m, &state, &sv, &release);
+		if (!scanned_out)
+			state.tearing_page_flip = true;
+	}
 	az_scanout_record_verdict(m, sv);
 	Client *candidate = scanned_out ? mon_hdr_scanout_candidate(m) : NULL;
 	if (candidate != NULL && !m->tear_retry_synced &&
