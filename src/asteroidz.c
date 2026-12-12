@@ -1024,7 +1024,7 @@ struct Monitor {
 	 * `tear_torn` landed as an immediate flip. `tear_test_refused` never asked
 	 * for one, because the backend's test said this state is not tearable.
 	 * `tear_busy_synced` asked, was refused AT COMMIT TIME -- which no test can
-	 * predict, see apply_tear_state() -- and landed on the vblank instead.
+	 * predict, see az_present_scene() -- and landed on the vblank instead.
 	 * `tear_dropped` did not land at all.
 	 *
 	 * Counted rather than logged per frame: one session on DP-1 produced 24943
@@ -1042,7 +1042,7 @@ struct Monitor {
 	 * THE LAST CLIENT COMMIT THIS OUTPUT TORE TO, and how many flips were
 	 * skipped because it had not moved. needs_frame cannot bound the torn
 	 * path: it reads output->needs_frame and gamma_lut_changed as well as the
-	 * damage apply_tear_state() clears, so any one of the other two holds it
+	 * damage az_present_scene() clears, so any one of the other two holds it
 	 * true and the flip repeats with the same buffer already on the plane.
 	 */
 	uint64_t tear_last_commit;
@@ -3008,10 +3008,6 @@ static bool capture_recording_toggle(Monitor *m, const struct wlr_box *region) {
 	return capture_recording_start(m, region);
 }
 
-/* M13B: direct scanout eligibility and the attempt. BEFORE ext-protocol/all.h
- * because tearing.h is inside it and a torn frame can scan out too -- see the
- * note in apply_tear_state(). */
-#include "render/az_scanout.h"
 #include "ext-protocol/all.h"
 /* M6B/D6. The ONE preferred-colour policy, before either protocol frontend
  * that serializes it -- so neither can invent its own. */
@@ -9947,11 +9943,7 @@ static void render_monitor(Monitor *m) {
 	LayerSurface *l = NULL, *tmpl = NULL;
 	int32_t i;
 	struct wl_list *layer_list;
-	bool frame_allow_tearing = false;
-	bool pace_needed_frame = false, pace_committed = false;
-	uint64_t pace_damage_px = 0;
-	int pace_damage_rects = 0;
-	pixman_box32_t pace_damage_ext = {0, 0, 0, 0};
+	struct az_present_result present = {0};
 	struct timespec now;
 	bool need_more_frames = false;
 	struct timespec render_t0;
@@ -9982,8 +9974,6 @@ static void render_monitor(Monitor *m) {
 	/* Opened after the early returns so a bailed-out frame doesn't show up as
 	 * a zero-cost render -- those are not frames, and counting them would drag
 	 * the visible distribution toward zero. */
-
-	frame_allow_tearing = check_tearing_frame_allow(m);
 
 	/*
 	 * M13B: every frame starts having answered nothing about scanout. The
@@ -10118,330 +10108,8 @@ static void render_monitor(Monitor *m) {
 	}
 
 
-	/* The commit: build the output state and hand it to the backend. On the
-	 * ordinary path this is wlr_scene_output_commit, which is where scenefx's
-	 * own zones (fx_pass, and the frame mark itself) live -- so this zone is
-	 * the seam between asteroidz's frame and the renderer's. */
-
-	// only build and commit state when a frame is actually needed
-	/* apply_tear_state() opens with the same needs_frame test its siblings
-	 * are gated on, and bounds itself on new content besides -- see the note
-	 * there, and the correction in known-issues.md about an earlier gate here
-	 * that duplicated the first test and could not have bounded anything. */
-	if (config.allow_tearing && frame_allow_tearing && !m->hdr_pending_change &&
-			!(shotui.want_capture && shotui.capture_mon == m)) {
-		apply_tear_state(m);
-	} else if (shotui.want_capture && shotui.capture_mon == m) {
-		wlr_log(WLR_DEBUG, "screenshot_ui: fulfilling capture on %s",
-			m->wlr_output->name);
-		/* screenshot_ui asked to freeze this monitor: build+commit this
-		 * frame ourselves (unconditionally, ignoring needs_frame) so we
-		 * can grab a locked reference to its rendered buffer before it's
-		 * handed to the output */
-		struct wlr_output_state state;
-		wlr_output_state_init(&state);
-		struct az_frame_options frame_options = {
-			.color_transform = az_output_color_transform(m),
-		};
-		struct wlr_buffer *captured = NULL;
-		if (az_output_build_frame(m, &state, &frame_options)) {
-			if (state.buffer)
-				captured = wlr_buffer_lock(state.buffer);
-			if (!az_output_commit_frame(m, &state)) {
-				wlr_log(WLR_ERROR,
-						"screenshot_ui: failed to commit capture frame on %s",
-						m->wlr_output->name);
-				az_output_commit_failed(m);
-			}
-		} else {
-			wlr_log(WLR_ERROR,
-					"screenshot_ui: failed to build capture state for %s",
-					m->wlr_output->name);
-		}
-		wlr_output_state_finish(&state);
-
-		ScreenshotMode captured_mode = shotui.capture_mode;
-		shotui.want_capture = false;
-		shotui.capture_mon = NULL;
-		if (captured)
-			screenshot_ui_on_captured(m, captured_mode, captured);
-	} else if (m->hdr_pending_change) {
-		/* fold a pending HDR/color-state change into this frame's own
-		 * commit (which carries a fresh buffer) instead of issuing a
-		 * separate out-of-band commit that could race an in-flight
-		 * page-flip and get rejected by the DRM backend */
-		struct wlr_output_state state;
-		wlr_output_state_init(&state);
-		/* A COLOUR-STATE change needs a modeset, and the kernel says so by
-		 * refusing the commit outright.
-		 *
-		 * mon_state_apply_color() rewrites the connector's image description
-		 * and can flip render_format to XRGB2101010. Those are modeset-only
-		 * properties on DRM, and wlroots only passes ALLOW_MODESET when the
-		 * state asks for reconfiguration (backend/drm/drm.c: `.modeset =
-		 * state->allow_reconfiguration`). A freshly initialised state does not
-		 * -- only set_mode/set_enabled turn it on -- so every HDR transition
-		 * committed with PAGE_FLIP_EVENT | ATOMIC_NONBLOCK and came back
-		 * `Atomic commit failed: Invalid argument`, 100% of the time.
-		 *
-		 * The fallback then retrained the output, which is two full modesets
-		 * (23.976Hz, then back to 60) and a visible flash -- so the path
-		 * written to AVOID an out-of-band commit was taking the most
-		 * disruptive route available on every single toggle. Allowing
-		 * reconfiguration makes this commit blocking, which is the right
-		 * trade: one blocking commit on a deliberate, rare HDR change beats a
-		 * guaranteed failure plus a retrain. */
-		state.allow_reconfiguration = true;
-		m->hdr_state_commits++;
-		/* By decade: if this is genuinely rare the first few lines are the
-		 * whole story, and if it is not, the count is the finding. */
-		if (az_log_decade(m->hdr_state_commits)) {
-			wlr_log(WLR_INFO, "HDR state commit on %s: blocking modeset, "
-				"hdr=%d (%" PRIu64 " so far)", m->wlr_output->name,
-				(int)m->hdr, m->hdr_state_commits);
-		}
-		mon_state_apply_color(m, &state);
-		mon_derive_color_state(m, &state);
-		struct az_frame_options frame_options = {
-			/* The state being committed may not have reached
-			 * wlr_output->image_description yet, so `m->hdr` stands in for
-			 * that half; the rest of the ownership rule is the shared one. */
-			.color_transform = m->hdr ? NULL : az_output_color_transform(m),
-		};
-		if (az_output_build_frame(m, &state, &frame_options)) {
-			if (!az_output_commit_frame(m, &state)) {
-				wlr_log(WLR_ERROR,
-						"HDR pending-change commit failed on %s, retraining",
-						m->wlr_output->name);
-				az_output_commit_failed(m);
-				monitor_start_retrain(m, 50);
-			}
-		} else {
-			wlr_log(WLR_ERROR,
-					"HDR pending-change: failed to build state for %s, retraining",
-					m->wlr_output->name);
-			/* don't silently give up: without the retrain, the output is
-			 * left rendering the OLD color state indefinitely, while
-			 * m->hdr already reports the new (unapplied) value */
-			monitor_start_retrain(m, 50);
-		}
-		wlr_output_state_finish(&state);
-		m->hdr_pending_change = false;
-		/*
-		 * M6B/D6. HERE, AND NOT IN hdr_resolve(). What a surface should prefer
-		 * is read off `wlr_output->image_description`, which only becomes
-		 * current when the state COMMITS -- hdr_resolve merely sets the pending
-		 * flag. Announcing from there would state the description the output is
-		 * about to leave, which is worse than silence: a client would retarget
-		 * to PQ at the moment the output dropped out of it.
-		 *
-		 * Unconditional on reaching here, failure branches included: a failed
-		 * commit leaves the output on its OLD description, and re-stating the
-		 * truth costs a comparison inside wlroots (it suppresses an identical
-		 * description) while a missed update leaves a client tone-mapping for a
-		 * display state that no longer exists.
-		 */
-		mon_send_preferred_descriptions(m);
-		/* M6B/D6. And the frog path, which carries what wp-cm currently
-		 * cannot: wlroots drops a preferred description's mastering
-		 * luminances and max_cll/max_fall, so this is the only route by which
-		 * a client learns the panel's actual ceiling. Same moment, same
-		 * reason. */
-		frog_send_preferred_metadata_all(m);
-	} else if (wlr_scene_output_needs_frame(m->scene_output)) {
-		pace_needed_frame = true;
-		/* What wlr_scene_output_commit() does, written out, because the
-		 * build step in the middle has to be az_output_build_frame(). The
-		 * needs-frame check stays: scene_output clears its own pending damage
-		 * from the committed state's damage region, so it goes quiet again
-		 * whatever built the frame. */
-		struct wlr_output_state state;
-		wlr_output_state_init(&state);
-		struct az_frame_options frame_options = {
-			.color_transform = az_output_color_transform(m),
-		};
-		/*
-		 * ── M13B: TRY THE DISPLAY FIRST ───────────────────────────────────
-		 *
-		 * A fullscreen client whose buffer IS this output's picture does not
-		 * need compositing -- it needs handing to the display. The attempt
-		 * costs one KMS test when it is eligible at all, and eligibility is
-		 * decided from compositor state before any test happens, so an
-		 * ordinary desktop frame pays a candidate lookup and nothing more.
-		 *
-		 * The verdict is recorded either way, because "why is my game not
-		 * scanning out" is the question this milestone exists to answer, and
-		 * an answer only available when the answer is yes is not one.
-		 */
-		enum az_scanout_verdict sv = AZ_SCANOUT_NO_CANDIDATE;
-		struct az_scanout_release release = {0};
-		bool scanned_out = az_scanout_try(m, &state, &sv, &release);
-		az_scanout_record_verdict(m, sv);
-		if (scanned_out) {
-			az_output_sample_surface(m, release.surface, true);
-			bool landed = az_output_commit_frame(m, &state);
-			if (!landed) {
-				wlr_log(WLR_ERROR, "scanout: commit failed on %s",
-					m->wlr_output->name);
-				az_output_commit_failed(m);
-			} else {
-				/* Counted where it lands, not where it is attempted: a
-				 * scanout_frames that includes frames the display refused
-				 * reads as "the fast path is working" while the screen
-				 * stutters. */
-				m->scanout_frames++;
-				/* Same guard, same reason: a release registered for a commit
-				 * that failed frees a buffer the display never took. */
-				az_scanout_notify_scanned_out(m, &release);
-			}
-			wlr_output_state_finish(&state);
-			/*
-			 * ── THE DAMAGE IS SETTLED HERE, OR THE OUTPUT NEVER SLEEPS ────
-			 *
-			 * wlr_scene_output_needs_frame() is true while
-			 * pending_commit_damage is non-empty, and it is the COMPOSITION
-			 * path that normally empties it. Skipping composition without
-			 * clearing it leaves the output permanently needing a frame: the
-			 * compositor would re-scan-out at the panel's maximum rate forever,
-			 * including with the game paused and nothing changing.
-			 *
-			 * Clearing outright rather than subtracting is right for scanout
-			 * specifically: the whole output was replaced by the client's
-			 * buffer, so there is no partial region left owing.
-			 */
-			/* And only when it landed. A failed commit that clears the
-			 * damage anyway forgets a picture nobody saw, and the frame-done
-			 * below tells the client the display is finished with a buffer it
-			 * never took. See the same guard in apply_tear_state(). */
-			if (landed) {
-				pixman_region32_clear(
-					&m->scene_output->pending_commit_damage);
-				/* The scene still owes frame-done to everything it would have
-				 * drawn: a client that never hears back stops rendering. */
-				struct timespec sdone;
-				clock_gettime(CLOCK_MONOTONIC, &sdone);
-				wlr_scene_output_send_frame_done(m->scene_output, &sdone);
-			}
-			goto scanout_done;
-		}
-		if (az_output_build_frame(m, &state, &frame_options)) {
-			/* The damage this frame actually committed, in output-buffer
-			 * pixels, before wlr_output_state_finish() frees the region.
-			 * "Damage amplification" is a ratio and the denominator is the
-			 * geometry that moved -- so the numerator has to be the region
-			 * the compositor really asked the GPU to redraw, not the one the
-			 * scene graph was asked to accumulate. */
-			if (az_pace_on() && (state.committed & WLR_OUTPUT_STATE_DAMAGE)) {
-				int nrects = 0;
-				const pixman_box32_t *rects =
-					pixman_region32_rectangles(&state.damage, &nrects);
-				uint64_t px = 0;
-				for (int r = 0; r < nrects; r++)
-					px += (uint64_t)(rects[r].x2 - rects[r].x1) *
-						(uint64_t)(rects[r].y2 - rects[r].y1);
-				pace_damage_px = px;
-				pace_damage_rects = nrects;
-				/* The union's bounding box, alongside the area. 1.7Mpx in
-				 * three rects is a different defect depending on whether they
-				 * span the output or sit on top of each other, and area alone
-				 * cannot tell the two apart. */
-				const pixman_box32_t *ext =
-					pixman_region32_extents(&state.damage);
-				pace_damage_ext = *ext;
-			}
-			/* ADR-609 needs the commit CALL instant as well as its return:
-			 * together they separate "the pass was not ready in time" from
-			 * "the atomic commit itself consumed the margin", and a verdict
-			 * that cannot tell those apart is the reflex this table exists to
-			 * stop. */
-			struct timespec cc;
-			clock_gettime(CLOCK_MONOTONIC, &cc);
-			uint64_t commit_call_ns =
-				(uint64_t)cc.tv_sec * 1000000000ull + (uint64_t)cc.tv_nsec;
-			if (!az_output_commit_frame(m, &state)) {
-				wlr_log(WLR_ERROR, "Failed to commit frame on %s",
-						m->wlr_output->name);
-				az_output_commit_failed(m);
-			} else {
-				pace_committed = true;
-				/* M-8: the commit that this frame's presentation will report
-				 * back. Stamped AFTER the commit returns, so the interval to
-				 * `when` is genuinely commit-to-photons and contains no
-				 * compositor work. */
-				struct timespec ct;
-				clock_gettime(CLOCK_MONOTONIC, &ct);
-				m->m8_commit_ns =
-					(uint64_t)ct.tv_sec * 1000000000ull + (uint64_t)ct.tv_nsec;
-				m->m8_commit_seq = m->wlr_output->commit_seq;
-				m->m8_armed = true;
-				/* How long the event loop was not in poll(). See the counters'
-				 * comment in az_avk.h: cpu_frame_us covers AVK's record phase
-				 * only, so a commit that blocks is invisible to every number
-				 * this compositor reports -- while libinput complains that
-				 * input is 50ms late. */
-				{
-					uint64_t c_ns = m->m8_commit_ns > commit_call_ns
-						? m->m8_commit_ns - commit_call_ns : 0;
-					uint64_t h_ns = m->m8_commit_ns > m->m8_arm_ns
-						? m->m8_commit_ns - m->m8_arm_ns : 0;
-					avk.commit_samples++;
-					avk.commit_ns_sum += c_ns;
-					if (c_ns > avk.commit_ns_max)
-						avk.commit_ns_max = c_ns;
-					avk.handler_ns_sum += h_ns;
-					if (h_ns > avk.handler_ns_max)
-						avk.handler_ns_max = h_ns;
-					if (h_ns > 10000000ull)
-						avk.handler_over_10ms++;
-					if (h_ns > 30000000ull) {
-						avk.handler_over_30ms++;
-						/*
-						 * NAME THE PARTS OF A STALL, once it is a stall.
-						 *
-						 * handler_over_30ms and cpu_frame_us_p99 disagree
-						 * about how often a frame runs long -- 3.3% against
-						 * 1% -- and no aggregate can say where the missing
-						 * time went. Guessing produced a fix for a cause
-						 * that was not there once already.
-						 *
-						 * `record` is AVK's record phase, `join` is what it
-						 * spent inside that waiting for a client's SHM copy,
-						 * `commit` is the KMS commit. `unaccounted` is the
-						 * rest of the frame handler: the animation ticks,
-						 * fadeouts, cursor zoom and per-client work between
-						 * the arm and the build. That last one is the
-						 * suspect precisely because nothing has ever
-						 * measured it.
-						 *
-						 * Deliberately not rate-limited. libinput caps its
-						 * own complaint at five per hour, so the log went
-						 * quiet while the stalls continued -- and the stalls
-						 * arrive in bursts, which is a shape only one line
-						 * each can show.
-						 */
-						uint64_t rec_ns = avk.frame_record_us * 1000ull;
-						wlr_log(WLR_ERROR,
-							"frame stall on %s: handler=%" PRIu64 "us "
-							"record=%" PRIu64 "us join=%" PRIu64 "us "
-							"commit=%" PRIu64 "us unaccounted=%" PRIu64 "us",
-							m->wlr_output->name, h_ns / 1000,
-							avk.frame_record_us, avk.frame_join_ns / 1000,
-							c_ns / 1000,
-							h_ns > rec_ns + c_ns
-								? (h_ns - rec_ns - c_ns) / 1000 : 0);
-					}
-				}
-				az_presenter_committed(m, m->wlr_output->commit_seq,
-					commit_call_ns, m->m8_commit_ns);
-			}
-		} else {
-			wlr_log(WLR_ERROR, "Failed to build frame for %s",
-					m->wlr_output->name);
-		}
-		wlr_output_state_finish(&state);
-scanout_done:
-		;
-	}
+	/* The commit: build the output state and hand it to the backend. */
+	az_output_present(m, &present);
 
 
 skip:
@@ -10506,19 +10174,19 @@ skip:
 		prefix_d = px > tag_cost_prefix0 ? px - tag_cost_prefix0 : 0;
 		reb_d = reb > tag_cost_reb0 ? reb - tag_cost_reb0 : 0;
 		hit_d = hit > tag_cost_hit0 ? hit - tag_cost_hit0 : 0;
-		az_tag_cost_frame(in_tag, az_pace_now_ns(), dur_ms, pace_committed,
-			(uint64_t)pace_damage_px, prefix_d, reb_d, hit_d);
+		az_tag_cost_frame(in_tag, az_pace_now_ns(), dur_ms, present.committed,
+			(uint64_t)present.damage_px, prefix_d, reb_d, hit_d);
 	}
 
 	AZ_PACE("render mon=%s dur_us=%lld needed=%d committed=%d more=%d "
 		"damage_px=%llu damage_rects=%d damage_ext=%d,%d,%dx%d t_ns=%llu",
 		m->wlr_output->name,
-		(long long)(dur_ms * 1000.0), pace_needed_frame ? 1 : 0,
-		pace_committed ? 1 : 0, need_more_frames ? 1 : 0,
-		(unsigned long long)pace_damage_px, pace_damage_rects,
-		pace_damage_ext.x1, pace_damage_ext.y1,
-		pace_damage_ext.x2 - pace_damage_ext.x1,
-		pace_damage_ext.y2 - pace_damage_ext.y1,
+		(long long)(dur_ms * 1000.0), present.needed ? 1 : 0,
+		present.committed ? 1 : 0, need_more_frames ? 1 : 0,
+		(unsigned long long)present.damage_px, present.damage_rects,
+		present.damage_ext.x1, present.damage_ext.y1,
+		present.damage_ext.x2 - present.damage_ext.x1,
+		present.damage_ext.y2 - present.damage_ext.y1,
 		(unsigned long long)az_pace_now_ns());
 }
 
