@@ -38,6 +38,11 @@ binds {
 }
 ```
 
+A held key repeats its bind (after `repeat_delay`, at `repeat_rate`), except
+for the `toggle_*` dispatchers: a toggle fires once per press. Repeating one
+only flips it back, and a slow toggle could be undone by a repeat that came due
+before the release was read — Super+F on an HDR game did exactly that.
+
 Absent is off, and `#false` is off too — so a generated config can say "not this
 one" without deleting the node. Both KDL boolean spellings work: `#true` (KDL v2)
 and bare `true` (v1).

@@ -48,6 +48,9 @@ typedef struct {
 	bool islockapply;
 	bool isreleaseapply;
 	bool ispassapply;
+	/* a toggle_* action: held keys repeat, and a toggle that fires twice
+	 * undoes itself (see keybinding) */
+	bool isnorepeat;
 } KeyBinding;
 
 typedef struct {
@@ -3257,6 +3260,7 @@ bool parse_option(Config *config, char *key, char *value) {
 			bind_source_note("bind", mod_str, keysym_str, func_name, raw,
 							 bind_source_arity(raw, BIND_SOURCE_ARGS),
 							 binding->mode, binding);
+			binding->isnorepeat = strncmp(func_name, "toggle_", 7) == 0;
 			config->key_bindings_count++;
 		}
 
