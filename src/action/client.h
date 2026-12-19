@@ -104,9 +104,7 @@ void client_active(Client *c) {
 		return;
 
 	if (c->isminimized) {
-		c->is_in_scratchpad = 0;
-		c->isnamedscratchpad = 0;
-		c->is_scratchpad_show = 0;
+		client_leave_scratchpad(c);
 		setborder_color(c);
 		show_hide_client(c);
 		arrange(c->mon, true, false);

@@ -85,6 +85,25 @@ int main(void) {
 	assert(!az_ws_request(fake, AZ_WS_FULLSCREEN).next.fake_fullscreen);
 	assert(az_ws_request(fake, AZ_WS_MAXIMIZE).next.fake_fullscreen);
 
+	/* pinning floats a tiled window; unpinning leaves placement alone */
+	row("pin a tiled window", st(TILED_, AZ_SIZE_NORMAL), AZ_WS_PIN, FLOAT_,
+		AZ_SIZE_NORMAL, LEAVE | PLACE | RAISE);
+	row("pin a floating window", st(FLOAT_, AZ_SIZE_NORMAL), AZ_WS_PIN, FLOAT_,
+		AZ_SIZE_NORMAL, RAISE);
+	assert(az_ws_request(st(FLOAT_, AZ_SIZE_NORMAL), AZ_WS_PIN).next.pinned);
+	row("unpin", st(FLOAT_, AZ_SIZE_NORMAL), AZ_WS_UNPIN, FLOAT_,
+		AZ_SIZE_NORMAL, 0);
+
+	/* fake fullscreen ends real fullscreen */
+	row("fake-fullscreen a fullscreen floating window",
+		st(FLOAT_, AZ_SIZE_FULLSCREEN), AZ_WS_FAKE_FULLSCREEN, FLOAT_,
+		AZ_SIZE_NORMAL, PLACE);
+	row("fake-fullscreen a maximized window", st(TILED_, AZ_SIZE_MAXIMIZED),
+		AZ_WS_FAKE_FULLSCREEN, TILED_, AZ_SIZE_MAXIMIZED, 0);
+	assert(az_ws_request(st(TILED_, AZ_SIZE_NORMAL), AZ_WS_FAKE_FULLSCREEN)
+			   .next.fake_fullscreen);
+	assert(!az_ws_request(fake, AZ_WS_UNFAKE_FULLSCREEN).next.fake_fullscreen);
+
 	/* pinned and scratchpad imply floating; tiling drops them */
 	struct az_window_state pinned = st(FLOAT_, AZ_SIZE_NORMAL);
 	pinned.pinned = true;

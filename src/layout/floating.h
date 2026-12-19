@@ -29,7 +29,11 @@ void floatlayout(Monitor *m) {
 			client_is_unmanaged(c) || c->isfloating)
 			continue;
 
-		c->isfloating = 1;
+		/* the float layout floats every window on its tag; where each one
+		 * goes is decided below, not by a placement request */
+		struct az_window_state ws = client_window_state(c);
+		ws.floating = true;
+		client_state_write(c, ws);
 		c->autofloated = 1;
 		wlr_scene_node_reparent(&c->scene->node,
 								layers[c->isoverlay ? LyrOverlay : LyrTop]);
@@ -65,7 +69,9 @@ static void floating_layout_untangle(Monitor *m) {
 		if (!c->autofloated || !VISIBLEON(c, m) || c->iskilling)
 			continue;
 		c->autofloated = 0;
-		c->isfloating = 0;
+		struct az_window_state ws = client_window_state(c);
+		ws.floating = false;
+		client_state_write(c, ws);
 		wlr_scene_node_reparent(&c->scene->node, layers[LyrTile]);
 	}
 }

@@ -48,6 +48,10 @@ enum az_ws_request {
 	AZ_WS_FULLSCREEN,
 	AZ_WS_UNFULLSCREEN, /* only ends fullscreen; a maximized window stays */
 	AZ_WS_MONITOR_CHANGED,
+	AZ_WS_PIN,
+	AZ_WS_UNPIN,
+	AZ_WS_FAKE_FULLSCREEN,
+	AZ_WS_UNFAKE_FULLSCREEN,
 };
 
 enum az_ws_effect {
@@ -102,6 +106,31 @@ static inline struct az_ws_step az_ws_request(struct az_window_state s,
 			if (s.floating)
 				step.effects |= AZ_WS_FX_PLACE_FLOAT;
 		}
+		break;
+	case AZ_WS_PIN:
+		n->pinned = true;
+		step.effects |= AZ_WS_FX_RAISE;
+		if (!s.floating) {
+			step.effects |= AZ_WS_FX_LEAVE_STACK;
+			if (s.size == AZ_SIZE_NORMAL)
+				step.effects |= AZ_WS_FX_PLACE_FLOAT;
+		}
+		break;
+	case AZ_WS_UNPIN:
+		n->pinned = false;
+		break;
+	case AZ_WS_FAKE_FULLSCREEN:
+		/* told it is fullscreen while it keeps its size: real fullscreen
+		 * would contradict that, so it ends */
+		n->fake_fullscreen = true;
+		if (s.size == AZ_SIZE_FULLSCREEN) {
+			n->size = AZ_SIZE_NORMAL;
+			if (s.floating)
+				step.effects |= AZ_WS_FX_PLACE_FLOAT;
+		}
+		break;
+	case AZ_WS_UNFAKE_FULLSCREEN:
+		n->fake_fullscreen = false;
 		break;
 	case AZ_WS_MONITOR_CHANGED:
 		/* no state changes; a normal floating window's geometry belongs to

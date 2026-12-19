@@ -1638,6 +1638,10 @@ static void setcursor(struct wl_listener *listener, void *data);
 static void setfloating(Client *c, int32_t floating);
 static struct az_window_state client_window_state(const Client *c);
 static struct az_window_state client_real_state(const Client *c);
+static void client_state_write(Client *c, struct az_window_state s);
+static void client_state_request(Client *c, enum az_ws_request r);
+static void client_state_resync(Client *c, bool rearrange);
+static void client_leave_scratchpad(Client *c);
 static void setfakefullscreen(Client *c, int32_t fakefullscreen);
 static void setfullscreen(Client *c, int32_t fullscreen, bool rearrange);
 static void setmaximizescreen(Client *c, int32_t maximizescreen,
@@ -3106,8 +3110,10 @@ void clear_fullscreen_flag(Client *c) {
 	}
 }
 
+/* Tell foreign-toplevel (and, if it changes the connector, the HDR commit)
+ * about a fullscreen state the flags already hold: client_state_write() is
+ * the writer, this is only the announcement. */
 void client_pending_fullscreen_state(Client *c, int32_t isfullscreen) {
-	c->isfullscreen = isfullscreen;
 
 	if (c->foreign_toplevel && !c->iskilling)
 		wlr_foreign_toplevel_handle_v1_set_fullscreen(c->foreign_toplevel,
@@ -3165,7 +3171,6 @@ void client_pending_fullscreen_state(Client *c, int32_t isfullscreen) {
 }
 
 void client_pending_maximized_state(Client *c, int32_t ismaximized) {
-	c->ismaximizescreen = ismaximized;
 	if (c->foreign_toplevel && !c->iskilling)
 		wlr_foreign_toplevel_handle_v1_set_maximized(c->foreign_toplevel,
 													 ismaximized);
@@ -3181,9 +3186,9 @@ void client_pending_minimized_state(Client *c, int32_t isminimized) {
 void show_scratchpad(Client *c) {
 	c->is_scratchpad_show = 1;
 	if (c->isfullscreen || c->ismaximizescreen) {
-		client_pending_fullscreen_state(c, 0);
-		client_pending_maximized_state(c, 0);
-		c->bw = c->isnoborder ? 0 : config.borderpx;
+		client_state_request(c, AZ_WS_UNFULLSCREEN);
+		client_state_request(c, AZ_WS_UNMAXIMIZE);
+		client_state_resync(c, false);
 	}
 
 	/* return if fullscreen */
@@ -3223,7 +3228,11 @@ void client_update_oldmonname_record(Client *c, Monitor *m) {
 
 void client_replace(Client *c, Client *w) {
 	c->bw = w->bw;
-	c->isfloating = w->isfloating;
+	{
+		struct az_window_state s = client_window_state(c);
+		s.floating = w->isfloating;
+		client_state_write(c, s);
+	}
 	c->isurgent = w->isurgent;
 	c->is_in_scratchpad = w->is_in_scratchpad;
 	c->is_scratchpad_show = w->is_scratchpad_show;
@@ -3319,6 +3328,11 @@ void client_replace(Client *c, Client *w) {
 													c->mon->wlr_output);
 	}
 
+	{
+		struct az_window_state s = client_window_state(c);
+		s.size = client_window_state(w).size;
+		client_state_write(c, s);
+	}
 	client_pending_fullscreen_state(c, w->isfullscreen);
 	client_pending_maximized_state(c, w->ismaximizescreen);
 	client_pending_minimized_state(c, w->isminimized);
@@ -8855,9 +8869,9 @@ void init_client_properties(Client *c) {
 	c->isminimized = 0;
 	c->isoverlay = 0;
 	c->isunglobal = 0;
+	c->is_scratchpad_show = 0;
 	c->is_in_scratchpad = 0;
 	c->isnamedscratchpad = 0;
-	c->is_scratchpad_show = 0;
 	c->special_name = NULL;
 	c->need_float_size_reduce = 0;
 	c->is_clip_to_hide = 0;
@@ -9157,18 +9171,14 @@ void maximizenotify(struct wl_listener *listener, void *data) {
 void unminimize(Client *c) {
 	if (c && c->is_in_scratchpad && c->is_scratchpad_show) {
 		client_pending_minimized_state(c, 0);
-		c->is_scratchpad_show = 0;
-		c->is_in_scratchpad = 0;
-		c->isnamedscratchpad = 0;
+		client_leave_scratchpad(c);
 		setborder_color(c);
 		return;
 	}
 
 	if (c && c->isminimized) {
 		show_hide_client(c);
-		c->is_scratchpad_show = 0;
-		c->is_in_scratchpad = 0;
-		c->isnamedscratchpad = 0;
+		client_leave_scratchpad(c);
 		setborder_color(c);
 		arrange(c->mon, false, false);
 		return;
@@ -9181,7 +9191,7 @@ void set_minimized(Client *c) {
 		return;
 
 	c->isglobal = 0;
-	c->ispinned = 0;
+	client_state_request(c, AZ_WS_UNPIN);
 	c->oldtags = c->mon->tagset[c->mon->seltags];
 	c->mini_restore_tag = c->tags;
 	c->tags = 0;
@@ -10842,6 +10852,28 @@ static struct az_window_state client_window_state(const Client *c) {
 	};
 }
 
+/* The one writer of the state flags. Everything that changes state goes
+ * through a request; this is for the few places that must SET a state
+ * wholesale -- a swallow copying its terminal, the overview, the float
+ * layout -- and it is what client_state_request() itself writes with. */
+static void client_state_write(Client *c, struct az_window_state s) {
+	c->isfloating = s.floating;
+	c->isfullscreen = s.size == AZ_SIZE_FULLSCREEN;
+	c->ismaximizescreen = s.size == AZ_SIZE_MAXIMIZED;
+	c->isfakefullscreen = s.fake_fullscreen;
+	c->ispinned = s.pinned;
+	c->isnamedscratchpad = s.scratchpad;
+}
+
+/* Out of every scratchpad: not shown, not stashed, not a named one. */
+static void client_leave_scratchpad(Client *c) {
+	struct az_window_state s = client_window_state(c);
+	s.scratchpad = false;
+	client_state_write(c, s);
+	c->is_scratchpad_show = 0;
+	c->is_in_scratchpad = 0;
+}
+
 /* The window's own state, whether or not the overview is holding it. */
 static struct az_window_state client_real_state(const Client *c) {
 	return c->overview_saved_valid ? c->overview_saved : client_window_state(c);
@@ -10883,16 +10915,10 @@ static void client_state_request(Client *c, enum az_ws_request r) {
 	struct az_ws_step step = az_ws_request(client_window_state(c), r);
 	const struct az_window_state *n = &step.next;
 
-	c->isfloating = n->floating;
-	c->isfullscreen = n->size == AZ_SIZE_FULLSCREEN;
-	c->ismaximizescreen = n->size == AZ_SIZE_MAXIMIZED;
-	c->isfakefullscreen = n->fake_fullscreen;
-	c->ispinned = n->pinned;
-	c->isnamedscratchpad = n->scratchpad;
+	client_state_write(c, *n);
 	if (r == AZ_WS_TILE) {
 		/* a tiled window is in no scratchpad, named or not */
-		c->is_scratchpad_show = 0;
-		c->is_in_scratchpad = 0;
+		client_leave_scratchpad(c);
 		c->need_float_size_reduce = 1;
 	}
 
@@ -10982,7 +11008,9 @@ void setfloating(Client *c, int32_t floating) {
 	if (!c)
 		return;
 	if (!c->mon || !client_surface(c)->mapped || c->iskilling) {
-		c->isfloating = floating;
+		struct az_window_state s = client_window_state(c);
+		s.floating = floating;
+		client_state_write(c, s);
 		return;
 	}
 
@@ -11035,14 +11063,9 @@ void setmaximizescreen(Client *c, int32_t maximizescreen, bool rearrange) {
 }
 
 void setfakefullscreen(Client *c, int32_t fakefullscreen) {
-	c->isfakefullscreen = fakefullscreen;
-	if (!c->mon)
-		return;
-
-	if (c->isfullscreen)
-		setfullscreen(c, 0, true);
-
-	client_set_fullscreen(c, fakefullscreen);
+	client_state_request(c, fakefullscreen ? AZ_WS_FAKE_FULLSCREEN
+										   : AZ_WS_UNFAKE_FULLSCREEN);
+	client_state_resync(c, true);
 }
 
 void setfullscreen(Client *c, int32_t fullscreen, bool rearrange) {
@@ -12373,7 +12396,9 @@ void overview_backup(Client *c) {
 			c->ov_snap_buf = wlr_buffer_lock(&ov_surf->buffer->base);
 	}
 	if (c->isfloating) {
-		c->isfloating = 0;
+		struct az_window_state grid = client_window_state(c);
+		grid.floating = false;
+		client_state_write(c, grid);
 		/* floating windows live on LyrTop (or LyrOverlay), which overview
 		 * disables to hide the bar -- move them to LyrTile so they show */
 		if (c->scene)
@@ -12385,7 +12410,10 @@ void overview_backup(Client *c) {
 	}
 
 	if (c->isfullscreen || c->ismaximizescreen) {
-		client_pending_fullscreen_state(c, 0); // clear the window's fullscreen flag
+		struct az_window_state grid = client_window_state(c);
+		grid.size = AZ_SIZE_NORMAL;
+		client_state_write(c, grid);
+		client_pending_fullscreen_state(c, 0);
 		client_pending_maximized_state(c, 0);
 		/* a fullscreen window lives on LyrFS (maximized on LyrMaximize);
 		 * the overview lays its mirror out on LyrTile, and clearing the flag
@@ -12419,11 +12447,8 @@ void overview_restore(Client *c, const Arg *arg) {
 	c->ov_effect.ov_live = false;
 	/* the flags the overview cleared come back from the saved state; the
 	 * layer, geometry and protocol state follow from the resync below */
-	if (c->overview_saved_valid) {
-		c->isfloating = c->overview_saved.floating;
-		c->isfullscreen = c->overview_saved.size == AZ_SIZE_FULLSCREEN;
-		c->ismaximizescreen = c->overview_saved.size == AZ_SIZE_MAXIMIZED;
-	}
+	if (c->overview_saved_valid)
+		client_state_write(c, c->overview_saved);
 	c->overview_saved = (struct az_window_state){0};
 	c->overview_saved_valid = false;
 	c->geom = c->overview_backup_geom;
@@ -13740,9 +13765,7 @@ void activatex11(struct wl_listener *listener, void *data) {
 	if (c->isminimized) {
 		client_pending_minimized_state(c, 0);
 		c->tags = c->mini_restore_tag;
-		c->is_scratchpad_show = 0;
-		c->is_in_scratchpad = 0;
-		c->isnamedscratchpad = 0;
+		client_leave_scratchpad(c);
 		setborder_color(c);
 		if (VISIBLEON(c, c->mon)) {
 			need_arrange = true;

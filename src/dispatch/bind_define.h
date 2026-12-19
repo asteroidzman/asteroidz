@@ -269,15 +269,16 @@ int32_t pin(const Arg *arg) {
 	if (!c || !c->mon || c->iskilling)
 		return 0;
 
-	c->ispinned = !c->ispinned;
-
 	if (c->ispinned) {
+		client_state_request(c, AZ_WS_UNPIN);
+	} else {
+		/* pinning a tiled window floats it at normal size, as toggling
+		 * floating would */
 		if (!c->isfloating)
 			setfloating(c, 1);
-		wlr_scene_node_raise_to_top(&c->scene->node);
+		client_state_request(c, AZ_WS_PIN);
 	}
-
-	arrange(c->mon, false, false);
+	client_state_resync(c, true);
 	printstatus(IPC_WATCH_CLIENT);
 	return 0;
 }
@@ -923,18 +924,14 @@ int32_t restore_minimized(const Arg *arg) {
 
 	if (c && c->is_in_scratchpad && c->is_scratchpad_show) {
 		client_pending_minimized_state(c, 0);
-		c->is_scratchpad_show = 0;
-		c->is_in_scratchpad = 0;
-		c->isnamedscratchpad = 0;
+		client_leave_scratchpad(c);
 		setborder_color(c);
 		return 0;
 	}
 
 	wl_list_for_each(c, &clients, link) {
 		if (c->isminimized && !c->isnamedscratchpad) {
-			c->is_scratchpad_show = 0;
-			c->is_in_scratchpad = 0;
-			c->isnamedscratchpad = 0;
+			client_leave_scratchpad(c);
 			show_hide_client(c);
 			setborder_color(c);
 			arrange(c->mon, false, false);
@@ -1661,7 +1658,11 @@ int32_t toggle_named_scratchpad(const Arg *arg) {
 		return 0;
 	}
 
-	target_client->isnamedscratchpad = 1;
+	{
+		struct az_window_state ws = client_window_state(target_client);
+		ws.scratchpad = true;
+		client_state_write(target_client, ws);
+	}
 	apply_named_scratchpad(target_client);
 	return 0;
 }
@@ -1806,9 +1807,7 @@ int32_t togglefullscreen(const Arg *arg) {
 	if (!sel)
 		return 0;
 
-	sel->is_scratchpad_show = 0;
-	sel->is_in_scratchpad = 0;
-	sel->isnamedscratchpad = 0;
+	client_leave_scratchpad(sel);
 
 	if (sel->isfullscreen)
 		setfullscreen(sel, 0, true);
@@ -1826,9 +1825,7 @@ int32_t toggleglobal(const Arg *arg) {
 		return 0;
 
 	if (c->is_in_scratchpad) {
-		c->is_in_scratchpad = 0;
-		c->is_scratchpad_show = 0;
-		c->isnamedscratchpad = 0;
+		client_leave_scratchpad(c);
 	}
 	c->isglobal ^= 1;
 	setborder_color(c);
@@ -1852,9 +1849,7 @@ int32_t togglemaximizescreen(const Arg *arg) {
 	if (!sel)
 		return 0;
 
-	sel->is_scratchpad_show = 0;
-	sel->is_in_scratchpad = 0;
-	sel->isnamedscratchpad = 0;
+	client_leave_scratchpad(sel);
 
 	if (sel->ismaximizescreen)
 		setmaximizescreen(sel, 0, true);
