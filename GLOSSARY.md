@@ -27,3 +27,27 @@ _Avoid_: vsynced, normal
 **Synced retry**:
 A torn presentation that the display refused, presented again as synced.
 _Avoid_: fallback, tear retry
+
+## Window state
+
+**Placement**:
+Whether a window is laid out by the tag's layout (tiled) or positioned by itself (floating). Independent of size mode: un-maximizing or leaving fullscreen returns a window to its placement.
+_Avoid_: float state, mode
+
+**Size mode**:
+How much of the monitor a window claims: normal, maximized or fullscreen. Exactly one at a time.
+_Avoid_: state (too broad)
+
+**Maximized**:
+The size mode that fills the monitor's work area, keeping the bar and gaps.
+_Avoid_: maximizescreen
+
+**Fullscreen**:
+The size mode that fills the whole monitor, with nothing drawn around it.
+
+**Fake fullscreen**:
+A window told it is fullscreen while it keeps its placement and normal size. Not a size mode; real fullscreen ends it.
+
+**Overview**:
+A way of displaying a monitor's windows, not a state of the windows. A window keeps its placement and size mode while the overview shows it otherwise.
+_Avoid_: overview state

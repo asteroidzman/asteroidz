@@ -137,6 +137,7 @@
 #include "draw/text-node.h"
 #include "draw/ufo-node.h"
 #include "present/az_presenter.h"
+#include "client/window_state.h"
 
 /* macros */
 #define ASTEROIDZ_MAX(A, B) ((A) > (B) ? (A) : (B))
@@ -3870,11 +3871,9 @@ void client_reset_mon_tags(Client *c, Monitor *mon, uint32_t newtags) {
 	}
 }
 
-void check_match_tag_floating_rule(Client *c, Monitor *mon) {
-	if (c->tags && !c->isfloating && mon && !c->swallowedby &&
-		mon->pertag->open_as_floating[get_tags_first_tag_num(c->tags)]) {
-		c->isfloating = 1;
-	}
+bool tag_opens_floating(Client *c, Monitor *mon) {
+	return c->tags && !c->isfloating && mon && !c->swallowedby &&
+		   mon->pertag->open_as_floating[get_tags_first_tag_num(c->tags)];
 }
 
 void applyrules(Client *c) {
@@ -4052,9 +4051,6 @@ void applyrules(Client *c) {
 
 	int32_t fullscreen_state_backup =
 		c->isfullscreen || client_wants_fullscreen(c);
-	/* setmon() -> setfloating() clears maximize on a floating window, so
-	 * open-maximized is carried across it the same way fullscreen is. */
-	int32_t maximize_state_backup = c->ismaximizescreen;
 
 	bool should_init_get_focus =
 		!c->isopensilent &&
@@ -4084,10 +4080,6 @@ void applyrules(Client *c) {
 	}
 
 	setfullscreen(c, fullscreen_state_backup, true);
-
-	/* open-maximized. Fullscreen wins when both were asked for. */
-	if (maximize_state_backup && !c->isfullscreen)
-		setmaximizescreen(c, 1, true);
 
 	if (c->isfakefullscreen) {
 		setfakefullscreen(c, 1);
@@ -10818,110 +10810,183 @@ void setcursor(struct wl_listener *listener, void *data) {
 	}
 }
 
-void // 0.5
-setfloating(Client *c, int32_t floating) {
+/*
+ * ── WINDOW STATE: THE ADAPTER ─────────────────────────────────────────────
+ *
+ * client/window_state.h decides what a request does to the state and which
+ * effects it needs; these carry that out on a Client. Two halves, on purpose:
+ *
+ *   client_state_request()  a CHANGE: new state plus its one-off effects
+ *                           (leave the scroller stack, restore the floating
+ *                           geometry, raise, make room).
+ *   client_state_resync()   NO change: make layer, geometry, border, protocol
+ *                           state and foreign-toplevel match the state.
+ *                           Idempotent; safe to call from anywhere.
+ *
+ * setfloating / setmaximizescreen / setfullscreen below are kept as the
+ * callers' vocabulary and are now a request plus a resync each.
+ */
+static struct az_window_state client_window_state(const Client *c) {
+	return (struct az_window_state){
+		.floating = c->isfloating,
+		.size = c->isfullscreen		  ? AZ_SIZE_FULLSCREEN
+				: c->ismaximizescreen ? AZ_SIZE_MAXIMIZED
+									  : AZ_SIZE_NORMAL,
+		.fake_fullscreen = c->isfakefullscreen,
+		.pinned = c->ispinned,
+		.scratchpad = c->isnamedscratchpad,
+	};
+}
 
-	Client *fc = NULL;
-	struct wlr_box target_box;
-	int32_t old_floating_state = c->isfloating;
-	c->isfloating = floating;
-	bool window_size_outofrange = false;
+/* AZ_WS_FX_PLACE_FLOAT: the remembered floating geometry, brought back on
+ * this monitor (shrunk and recentred if it no longer fits). A window being
+ * dragged keeps the geometry the drag gives it. */
+static void client_place_floating(Client *c) {
+	c->need_float_size_reduce = 0;
+	if (c == grabc)
+		return;
 
+	struct wlr_box target_box = c->geom;
+	if (!client_is_x11(c) && !c->iscustompos)
+		target_box = setclient_coordinate_center(c, c->mon, target_box, 0, 0);
+
+	if (c->float_geom.width > 0 && c->float_geom.height > 0) {
+		bool window_size_outofrange = false;
+		if (c->float_geom.width >= c->mon->w.width - config.gappoh) {
+			c->float_geom.width = c->mon->w.width * 0.9;
+			window_size_outofrange = true;
+		}
+		if (c->float_geom.height >= c->mon->w.height - config.gappov) {
+			c->float_geom.height = c->mon->w.height * 0.9;
+			window_size_outofrange = true;
+		}
+		if (window_size_outofrange) {
+			c->float_geom =
+				setclient_coordinate_center(c, c->mon, c->float_geom, 0, 0);
+		}
+		resize(c, c->float_geom, 0);
+	} else {
+		resize(c, target_box, 0);
+	}
+}
+
+static void client_state_request(Client *c, enum az_ws_request r) {
+	struct az_ws_step step = az_ws_request(client_window_state(c), r);
+	const struct az_window_state *n = &step.next;
+
+	c->isfloating = n->floating;
+	c->isfullscreen = n->size == AZ_SIZE_FULLSCREEN;
+	c->ismaximizescreen = n->size == AZ_SIZE_MAXIMIZED;
+	c->isfakefullscreen = n->fake_fullscreen;
+	c->ispinned = n->pinned;
+	c->isnamedscratchpad = n->scratchpad;
+	if (r == AZ_WS_TILE) {
+		/* a tiled window is in no scratchpad, named or not */
+		c->is_scratchpad_show = 0;
+		c->is_in_scratchpad = 0;
+		c->need_float_size_reduce = 1;
+	}
+
+	if (!c->mon || !client_surface(c)->mapped || c->iskilling)
+		return;
+
+	if (step.effects & AZ_WS_FX_LEAVE_STACK)
+		exit_scroller_stack(c);
+	if (step.effects & AZ_WS_FX_PLACE_FLOAT)
+		client_place_floating(c);
+	if (step.effects & AZ_WS_FX_RAISE)
+		wlr_scene_node_raise_to_top(&c->scene->node);
+	if (step.effects & AZ_WS_FX_MAKE_ROOM) {
+		Client *fc;
+		wl_list_for_each(fc, &clients, link) {
+			if (fc != c && VISIBLEON(fc, c->mon) && (c->tags & fc->tags) &&
+				ISFULLSCREEN(fc))
+				clear_fullscreen_flag(fc);
+		}
+	}
+}
+
+static void client_state_resync(Client *c, bool rearrange) {
 	if (!c || !c->mon || !client_surface(c)->mapped || c->iskilling)
 		return;
 
-	// pinned windows are forced floating; tiling one drops the pin
-	if (!floating && c->ispinned)
-		c->ispinned = 0;
+	/* The overview lays windows out itself, and a sized window's geometry
+	 * would fight it; the state is re-asserted when the overview ends. */
+	if (!c->mon->isoverview) {
+		const struct az_window_state s = client_window_state(c);
+		const bool fs = s.size == AZ_SIZE_FULLSCREEN;
+		const bool max = s.size == AZ_SIZE_MAXIMIZED;
 
-	target_box = c->geom;
-
-	if (floating == 1 && c != grabc) {
-
-		if (c->isfullscreen) {
-			client_pending_fullscreen_state(c, 0);
-			client_set_fullscreen(c, 0);
-		}
-
-		client_pending_maximized_state(c, 0);
-		exit_scroller_stack(c);
-
-		// recompute the centered coordinates
-		if (!client_is_x11(c) && !c->iscustompos)
-			target_box =
-				setclient_coordinate_center(c, c->mon, target_box, 0, 0);
+		client_set_fullscreen(c, fs || s.fake_fullscreen);
+		client_pending_fullscreen_state(c, fs);
+		if (!c->force_fakemaximize)
+			client_set_maximized(c, max);
+		client_pending_maximized_state(c, max);
+		if (!s.floating || c->force_tiled_state)
+			client_set_tiled(c, WLR_EDGE_TOP | WLR_EDGE_BOTTOM |
+									WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 		else
-			target_box = c->geom;
+			client_set_tiled(c, WLR_EDGE_NONE);
 
-		// restore to the memeroy geom
-		if (c->float_geom.width > 0 && c->float_geom.height > 0) {
-			if (c->mon &&
-				c->float_geom.width >= c->mon->w.width - config.gappoh) {
-				c->float_geom.width = c->mon->w.width * 0.9;
-				window_size_outofrange = true;
+		c->bw = fs || c->isnoborder ? 0 : config.borderpx;
+
+		/* the scroller sizes its own columns; floating windows it leaves alone */
+		if ((fs || max) && (!is_scroller_layout(c->mon) || s.floating)) {
+			struct wlr_box box = c->mon->m;
+			if (max) {
+				box.x = c->mon->w.x + config.gappoh;
+				box.y = c->mon->w.y + config.gappov;
+				box.width = c->mon->w.width - 2 * config.gappoh;
+				box.height = c->mon->w.height - 2 * config.gappov;
 			}
-			if (c->mon &&
-				c->float_geom.height >= c->mon->w.height - config.gappov) {
-				c->float_geom.height = c->mon->w.height * 0.9;
-				window_size_outofrange = true;
-			}
-			if (window_size_outofrange) {
-				c->float_geom =
-					setclient_coordinate_center(c, c->mon, c->float_geom, 0, 0);
-			}
-			resize(c, c->float_geom, 0);
-		} else {
-			resize(c, target_box, 0);
+			resize(c, box, fs);
 		}
 
-		c->need_float_size_reduce = 0;
-	} else if (c->isfloating && c == grabc) {
-		c->need_float_size_reduce = 0;
-	} else {
-		c->need_float_size_reduce = 1;
-		c->is_scratchpad_show = 0;
-		c->is_in_scratchpad = 0;
-		c->isnamedscratchpad = 0;
-		// make fullscreen windows on the current tag exit fullscreen and join the tiling
-		wl_list_for_each(fc, &clients,
-						 link) if (fc && fc != c && VISIBLEON(fc, c->mon) &&
-								   c->tags & fc->tags && ISFULLSCREEN(fc) &&
-								   old_floating_state) {
-			clear_fullscreen_flag(fc);
-		}
-	}
-
-	if (c->isoverlay) {
-		wlr_scene_node_reparent(&c->scene->node, layers[LyrOverlay]);
-	} else if (client_should_overtop(c) && c->isfloating) {
-		wlr_scene_node_reparent(&c->scene->node, layers[LyrTop]);
-	} else {
+		static const int32_t layer_of[] = {
+			[AZ_WS_LAYER_TILE] = LyrTile,
+			[AZ_WS_LAYER_TOP] = LyrTop,
+			[AZ_WS_LAYER_MAXIMIZE] = LyrMaximize,
+			[AZ_WS_LAYER_FULLSCREEN] = LyrFS,
+			[AZ_WS_LAYER_OVERLAY] = LyrOverlay,
+		};
 		wlr_scene_node_reparent(&c->scene->node,
-								layers[c->isfloating ? LyrTop : LyrTile]);
+								layers[layer_of[az_ws_layer(s, c->isoverlay)]]);
+
+		if (s.floating)
+			set_size_per(c->mon, c);
+
+		check_vrr_enable(c);
+		hdr_resolve_all();
 	}
 
-	if (c->isfloating) {
-		set_size_per(c->mon, c);
-	}
-
-	if (!c->force_fakemaximize)
-		client_set_maximized(c, false);
-
-	if (!c->isfloating || c->force_tiled_state) {
-		client_set_tiled(c, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT |
-								WLR_EDGE_RIGHT);
-	} else {
-		client_set_tiled(c, WLR_EDGE_NONE);
-	}
-
-	arrange(c->mon, false, false);
+	if (rearrange)
+		arrange(c->mon, false, false);
 
 	if (!c->isfloating) {
 		c->old_master_inner_per = c->master_inner_per;
 		c->old_stack_inner_per = c->stack_inner_per;
 	}
-
 	setborder_color(c);
+}
+
+void setfloating(Client *c, int32_t floating) {
+	if (!c)
+		return;
+	if (!c->mon || !client_surface(c)->mapped || c->iskilling) {
+		c->isfloating = floating;
+		return;
+	}
+
+	/* Floating a window by hand also returns it to normal size: that is what
+	 * toggle_floating, a drag out of the tiling or a modal dialog mean. The
+	 * window-state rule that placement never touches the size mode is about
+	 * state; this is a caller asking for both. */
+	if (floating && c != grabc) {
+		client_state_request(c, AZ_WS_UNFULLSCREEN);
+		client_state_request(c, AZ_WS_UNMAXIMIZE);
+	}
+	client_state_request(c, floating ? AZ_WS_FLOAT : AZ_WS_TILE);
+	client_state_resync(c, true);
 	printstatus(IPC_WATCH_ARRANGGE);
 }
 
@@ -10951,51 +11016,13 @@ void exit_scroller_stack(Client *c) {
 }
 
 void setmaximizescreen(Client *c, int32_t maximizescreen, bool rearrange) {
-	struct wlr_box maximizescreen_box;
 	if (!c || !c->mon || !client_surface(c)->mapped || c->iskilling)
 		return;
-
 	if (c->mon->isoverview)
 		return;
 
-	client_pending_maximized_state(c, maximizescreen);
-
-	if (maximizescreen) {
-
-		if (c->isfullscreen) {
-			client_pending_fullscreen_state(c, 0);
-			client_set_fullscreen(c, 0);
-		}
-
-		exit_scroller_stack(c);
-
-		maximizescreen_box.x = c->mon->w.x + config.gappoh;
-		maximizescreen_box.y = c->mon->w.y + config.gappov;
-		maximizescreen_box.width = c->mon->w.width - 2 * config.gappoh;
-		maximizescreen_box.height = c->mon->w.height - 2 * config.gappov;
-
-		wlr_scene_node_raise_to_top(&c->scene->node);
-		if (!is_scroller_layout(c->mon) || c->isfloating)
-			resize(c, maximizescreen_box, 0);
-	} else {
-		c->bw = c->isnoborder ? 0 : config.borderpx;
-		if (c->isfloating)
-			setfloating(c, 1);
-	}
-
-	wlr_scene_node_reparent(&c->scene->node,
-							layers[c->ismaximizescreen ? LyrMaximize
-								   : c->isfloating	   ? LyrTop
-													   : LyrTile]);
-
-	if (!c->force_fakemaximize && !c->ismaximizescreen) {
-		client_set_maximized(c, false);
-	} else if (!c->force_fakemaximize && c->ismaximizescreen) {
-		client_set_maximized(c, true);
-	}
-
-	if (rearrange)
-		arrange(c->mon, false, false);
+	client_state_request(c, maximizescreen ? AZ_WS_MAXIMIZE : AZ_WS_UNMAXIMIZE);
+	client_state_resync(c, rearrange);
 }
 
 void setfakefullscreen(Client *c, int32_t fakefullscreen) {
@@ -11009,62 +11036,16 @@ void setfakefullscreen(Client *c, int32_t fakefullscreen) {
 	client_set_fullscreen(c, fakefullscreen);
 }
 
-void setfullscreen(Client *c, int32_t fullscreen,
-				   bool rearrange) // use the custom fullscreen proxy's own fullscreen
-{
-
+void setfullscreen(Client *c, int32_t fullscreen, bool rearrange) {
 	if (!c || !c->mon || !client_surface(c)->mapped || c->iskilling)
 		return;
-
 	if (c->mon->isoverview)
 		return;
 
-	c->isfullscreen = fullscreen;
-
-	client_set_fullscreen(c, fullscreen);
-	client_pending_fullscreen_state(c, fullscreen);
-
-	if (fullscreen) {
-
-		if (c->ismaximizescreen && !c->force_fakemaximize) {
-			client_set_maximized(c, false);
-		}
-
-		client_pending_maximized_state(c, 0);
-
-		exit_scroller_stack(c);
-		c->isfakefullscreen = 0;
-
-		c->bw = 0;
-		wlr_scene_node_raise_to_top(&c->scene->node); // raise the view to the top
-		if (!is_scroller_layout(c->mon) || c->isfloating)
-			resize(c, c->mon->m, 1);
-
-	} else {
-		c->bw = c->isnoborder ? 0 : config.borderpx;
-		if (c->isfloating)
-			setfloating(c, 1);
-	}
-
-	if (c->isoverlay) {
-		wlr_scene_node_reparent(&c->scene->node, layers[LyrOverlay]);
-	} else if (fullscreen) {
-		/* dedicated layer above LyrTop: a bar (re)mapping on the top layer
-		 * can never end up stacked over a fullscreen window */
-		wlr_scene_node_reparent(&c->scene->node, layers[LyrFS]);
-	} else if (client_should_overtop(c) && c->isfloating) {
-		wlr_scene_node_reparent(&c->scene->node, layers[LyrTop]);
-	} else {
-		wlr_scene_node_reparent(&c->scene->node,
-								layers[c->isfloating ? LyrTop : LyrTile]);
-	}
-
-	check_vrr_enable(c);
-	hdr_resolve_all();
-
-	if (rearrange)
-		arrange(c->mon, false, false);
+	client_state_request(c, fullscreen ? AZ_WS_FULLSCREEN : AZ_WS_UNFULLSCREEN);
+	client_state_resync(c, rearrange);
 }
+
 
 void setgaps(int32_t oh, int32_t ov, int32_t ih, int32_t iv) {
 	selmon->gappoh = ASTEROIDZ_MAX(oh, 0);
@@ -11200,10 +11181,14 @@ void setmon(Client *c, Monitor *m, uint32_t newtags, bool focus) {
 		reset_foreign_tolevel(c, oldmon, m);
 		resize(c, c->geom, 0);
 		client_reset_mon_tags(c, m, newtags);
-		check_match_tag_floating_rule(c, m);
-		setfloating(c, c->isfloating);
-		setfullscreen(c, c->isfullscreen,
-					  true); /* This will call arrange(c->mon) */
+		/* A monitor change is not a state change: re-assert the state where
+		 * the window now is. It used to call setfloating(c, c->isfloating),
+		 * whose transition cleared maximize -- a floating maximized window
+		 * lost it on every tagmon and hotplug. */
+		if (tag_opens_floating(c, m))
+			client_state_request(c, AZ_WS_FLOAT);
+		client_state_request(c, AZ_WS_MONITOR_CHANGED);
+		client_state_resync(c, true);
 	}
 
 	if (focus && !client_is_x11_popup(c)) {
