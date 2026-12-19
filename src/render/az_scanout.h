@@ -10,16 +10,13 @@
  * is the difference between the compositor costing something and costing
  * nothing.
  *
- * It has not happened in this compositor since the scene absorption.
- * scene_entry_try_direct_scanout() lives in src/scene/wlr_scene.c with no
- * caller, because every frame goes through az_output_build_frame() ->
- * az_avk_build_frame(), which composites unconditionally. So this is a REVIVAL
- * in AVK's own frame seam rather than a port: the decision is re-derived here
- * from the compositor's state, and the orphan stays orphaned.
+ * The scene graph's own scanout attempt went with the scene absorption: every
+ * frame goes through az_output_build_frame(), so the decision is derived here
+ * from the compositor's state, in AVK's own frame seam.
  *
  * ── EVERY REFUSAL HAS A NAME ──────────────────────────────────────────────
  *
- * The scene version returns SCANOUT_INELIGIBLE from eleven different places.
+ * The scene version returned SCANOUT_INELIGIBLE from eleven different places.
  * That is the failure this milestone exists to fix: "why is my game not
  * scanning out" is unanswerable when every answer is the same constant. Each
  * rejection here carries a reason, and the reason is what the inspector prints.
