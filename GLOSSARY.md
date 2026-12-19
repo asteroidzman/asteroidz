@@ -49,5 +49,5 @@ The size mode that fills the whole monitor, with nothing drawn around it.
 A window told it is fullscreen while it keeps its placement and normal size. Not a size mode; real fullscreen ends it.
 
 **Overview**:
-A way of displaying a monitor's windows, not a state of the windows. A window keeps its placement and size mode while the overview shows it otherwise.
+A grid showing all of a monitor's windows as equal cells. A window's placement and size mode are held for it while the overview is open, and it gets them back when the overview closes, except a tiled sized window when another window on its tag was picked.
 _Avoid_: overview state

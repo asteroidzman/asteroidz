@@ -196,7 +196,7 @@
 #define LISTEN(E, L, H) wl_signal_add((E), ((L)->notify = (H), (L)))
 #define ISFULLSCREEN(A)                                                        \
 	((A)->isfullscreen || (A)->ismaximizescreen ||                             \
-	 (A)->overview_ismaximizescreenbak || (A)->overview_isfullscreenbak)
+	 (A)->overview_saved.size != AZ_SIZE_NORMAL)
 #define LISTEN_STATIC(E, H)                                                    \
 	do {                                                                       \
 		struct wl_listener *_l = ecalloc(1, sizeof(*_l));                      \
@@ -674,8 +674,11 @@ struct Client {
 	int32_t overview_backup_bw;
 	int32_t fullscreen_backup_x, fullscreen_backup_y, fullscreen_backup_w,
 		fullscreen_backup_h;
-	int32_t overview_isfullscreenbak, overview_ismaximizescreenbak,
-		overview_isfloatingbak;
+	/* The window's state while the overview has it: the overview clears the
+	 * flags so its grid sees every window as a plain cell, and puts them back
+	 * from here when it closes. Valid only between the two. */
+	struct az_window_state overview_saved;
+	bool overview_saved_valid;
 
 	struct wlr_xdg_toplevel_decoration_v1 *decoration;
 	struct wl_listener foreign_activate_request;
@@ -1633,6 +1636,8 @@ static void run(char *startup_cmd);
 static void set_activation_env(void);
 static void setcursor(struct wl_listener *listener, void *data);
 static void setfloating(Client *c, int32_t floating);
+static struct az_window_state client_window_state(const Client *c);
+static struct az_window_state client_real_state(const Client *c);
 static void setfakefullscreen(Client *c, int32_t fakefullscreen);
 static void setfullscreen(Client *c, int32_t fullscreen, bool rearrange);
 static void setmaximizescreen(Client *c, int32_t maximizescreen,
@@ -8833,9 +8838,8 @@ void init_client_properties(Client *c) {
 	c->isterm = 0;
 	c->noblur = 0;
 	c->tearing_hint = 0;
-	c->overview_isfullscreenbak = 0;
-	c->overview_ismaximizescreenbak = 0;
-	c->overview_isfloatingbak = 0;
+	c->overview_saved = (struct az_window_state){0};
+	c->overview_saved_valid = false;
 	c->pid = 0;
 	c->swallowing = NULL;
 	c->swallowedby = NULL;
@@ -10838,6 +10842,11 @@ static struct az_window_state client_window_state(const Client *c) {
 	};
 }
 
+/* The window's own state, whether or not the overview is holding it. */
+static struct az_window_state client_real_state(const Client *c) {
+	return c->overview_saved_valid ? c->overview_saved : client_window_state(c);
+}
+
 /* AZ_WS_FX_PLACE_FLOAT: the remembered floating geometry, brought back on
  * this monitor (shrunk and recentred if it no longer fits). A window being
  * dragged keeps the geometry the drag gives it. */
@@ -12345,10 +12354,8 @@ void overview_backup_surface(Client *c) {
 
 // save the window's old state when switching from the normal view to overview
 void overview_backup(Client *c) {
-	c->overview_isfloatingbak = c->isfloating;
-	c->overview_isfullscreenbak = c->isfullscreen;
-	c->overview_ismaximizescreenbak = c->ismaximizescreen;
-	c->overview_isfullscreenbak = c->isfullscreen;
+	c->overview_saved = client_window_state(c);
+	c->overview_saved_valid = true;
 	c->animation.tagining = false;
 	c->animation.tagouted = false;
 	c->animation.tagouting = false;
@@ -12410,16 +12417,15 @@ void overview_restore(Client *c, const Arg *arg) {
 	}
 	c->ov_clip_active = false;
 	c->ov_effect.ov_live = false;
-	c->isfloating = c->overview_isfloatingbak;
-	/* undo the overview reparent: send floating windows back to their layer */
-	if (c->isfloating && c->scene)
-		wlr_scene_node_reparent(&c->scene->node,
-								layers[c->isoverlay ? LyrOverlay : LyrTop]);
-	c->isfullscreen = c->overview_isfullscreenbak;
-	c->ismaximizescreen = c->overview_ismaximizescreenbak;
-	c->overview_isfloatingbak = 0;
-	c->overview_isfullscreenbak = 0;
-	c->overview_ismaximizescreenbak = 0;
+	/* the flags the overview cleared come back from the saved state; the
+	 * layer, geometry and protocol state follow from the resync below */
+	if (c->overview_saved_valid) {
+		c->isfloating = c->overview_saved.floating;
+		c->isfullscreen = c->overview_saved.size == AZ_SIZE_FULLSCREEN;
+		c->ismaximizescreen = c->overview_saved.size == AZ_SIZE_MAXIMIZED;
+	}
+	c->overview_saved = (struct az_window_state){0};
+	c->overview_saved_valid = false;
 	c->geom = c->overview_backup_geom;
 	c->bw = c->overview_backup_bw;
 	c->animation.tagining = false;
@@ -12438,19 +12444,20 @@ void overview_restore(Client *c, const Arg *arg) {
 		client_apply_x11_view_scale(c);
 	}
 
-	if (c->isfloating) {
-		// XRaiseWindow(dpy, c->win); // raise the floating window to the top
-		resize(c, c->overview_backup_geom, 0);
-	} else if (c->isfullscreen || c->ismaximizescreen) {
-		if (want_restore_fullscreen(c) && c->ismaximizescreen) {
-			setmaximizescreen(c, 1, false);
-		} else if (want_restore_fullscreen(c) && c->isfullscreen) {
-			setfullscreen(c, 1, false);
+	if (c->isfullscreen || c->ismaximizescreen) {
+		/* a sized window comes back sized, unless it is tiled and another
+		 * window on its tag was picked in the overview */
+		if (c->isfloating || want_restore_fullscreen(c)) {
+			client_state_request(c, c->isfullscreen ? AZ_WS_FULLSCREEN
+													: AZ_WS_MAXIMIZE);
 		} else {
-			client_pending_fullscreen_state(c, 0);
-			client_pending_maximized_state(c, 0);
-			setfullscreen(c, false, false);
+			client_state_request(c, AZ_WS_UNFULLSCREEN);
+			client_state_request(c, AZ_WS_UNMAXIMIZE);
 		}
+		client_state_resync(c, false);
+	} else if (c->isfloating) {
+		resize(c, c->overview_backup_geom, 0);
+		client_state_resync(c, false);
 	} else {
 		if (c->is_restoring_from_ov) {
 			c->is_restoring_from_ov = false;

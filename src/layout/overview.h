@@ -773,7 +773,7 @@ void overview_arrange_main(Monitor *m, bool instant) {
 		int32_t nh = 0;
 		wl_list_for_each(hc, &clients, link) {
 			if (hc->mon != m || hc->isunglobal || hc->isminimized ||
-				client_is_x11_popup(hc) || hc->overview_isfloatingbak)
+				client_is_x11_popup(hc) || hc->overview_saved.floating)
 				continue;
 			if (get_tags_first_tag_num(hc->tags) != main_tag)
 				continue;
@@ -790,7 +790,7 @@ void overview_arrange_main(Monitor *m, bool instant) {
 			Client *fc;
 			wl_list_for_each(fc, &fstack, flink) {
 				if (fc->mon != m || fc->isunglobal || fc->isminimized ||
-					client_is_x11_popup(fc) || fc->overview_isfloatingbak)
+					client_is_x11_popup(fc) || fc->overview_saved.floating)
 					continue;
 				if (get_tags_first_tag_num(fc->tags) != main_tag)
 					continue;
@@ -906,7 +906,7 @@ void overview_arrange_main(Monitor *m, bool instant) {
 		bool fully = (fl + fr < 0.01f && ft + fb < 0.01f);
 		/* a floating window sits on top and is freely placed on the desktop --
 		 * show it whole, don't treat it as a clipped tiled/scroller edge */
-		if (c->overview_isfloatingbak) {
+		if (c->overview_saved.floating) {
 			on_vp = true;
 			fully = true;
 		}
@@ -1079,7 +1079,7 @@ ov_main_chrome:
 			continue;
 		if (get_tags_first_tag_num(c->tags) != main_tag)
 			continue;
-		if (c->overview_isfloatingbak && c->scene && !c->is_overview_hidden)
+		if (c->overview_saved.floating && c->scene && !c->is_overview_hidden)
 			wlr_scene_node_raise_to_top(&c->scene->node);
 	}
 

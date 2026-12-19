@@ -278,7 +278,8 @@ static cJSON *build_client_json(Client *c) {
 	}
 	cJSON_AddItemToObject(obj, "tags", tags_mask_to_array(c->tags));
 	cJSON_AddBoolToObject(obj, "is_focused", c->isfocused);
-	cJSON_AddBoolToObject(obj, "is_fullscreen", c->isfullscreen);
+	cJSON_AddBoolToObject(obj, "is_fullscreen",
+						  client_real_state(c).size == AZ_SIZE_FULLSCREEN);
 	/* "vrr" is the honest per-client answer to "is this app under variable
 	 * refresh right now": VRR is an output-wide hardware state, so it's the
 	 * committed adaptive-sync status of the client's monitor (same query the
@@ -290,8 +291,9 @@ static cJSON *build_client_json(Client *c) {
 										WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED);
 	cJSON_AddBoolToObject(obj, "vrr_only_fullscreen",
 						  c->vrr_only_fullscreen > 0);
-	cJSON_AddBoolToObject(obj, "is_floating", c->isfloating);
-	cJSON_AddBoolToObject(obj, "is_maximized", c->ismaximizescreen);
+	cJSON_AddBoolToObject(obj, "is_floating", client_real_state(c).floating);
+	cJSON_AddBoolToObject(obj, "is_maximized",
+						  client_real_state(c).size == AZ_SIZE_MAXIMIZED);
 	cJSON_AddBoolToObject(obj, "is_global", c->isglobal);
 	cJSON_AddBoolToObject(obj, "is_unglobal", c->isunglobal);
 	cJSON_AddBoolToObject(obj, "is_overlay", c->isoverlay);
