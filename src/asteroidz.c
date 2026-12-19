@@ -1337,6 +1337,11 @@ struct Monitor {
 	 * checked against real outputs while a wrong answer still costs nothing.
 	 */
 	struct az_output_color_state color_state;
+	/* Whether AVK composites this output through Path A (the _SRGB
+	 * attachment) or Path B (the FP16 intermediate and encode pass), with the
+	 * AZ_M5_PATH_A / AZ_M5_PATH_B bisect handles applied. Written beside
+	 * color_state and only there, so a frame never reads the environment. */
+	bool compose_path_a, compose_path_b;
 	struct wlr_color_transform *icc_transform;
 	char icc_path[256];
 	/*
@@ -6896,6 +6901,8 @@ static void mon_derive_color_state(Monitor *m,
 	};
 	struct az_output_color_state prev = m->color_state;
 	m->color_state = az_output_color_derive(&desc);
+	az_avk_compose_paths(&m->color_state, &m->compose_path_a,
+		&m->compose_path_b);
 	if (prev.path != m->color_state.path
 			|| prev.encode_tf != m->color_state.encode_tf
 			|| prev.ref_nits != m->color_state.ref_nits

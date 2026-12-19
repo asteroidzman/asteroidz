@@ -635,11 +635,58 @@ struct avk_renderer_stats {
 	struct avk_hist ring_wait_hist;
 };
 
-struct avk_renderer {
-	/* Optional per-frame notification for texture commands actually drawn.
-	 * The caller owns feedback delivery and failed-submit recovery. */
+/*
+ * ── WHAT ONE FRAME IS RENDERED WITH ───────────────────────────────────────
+ *
+ * Everything about a frame that belongs to its OUTPUT rather than to the
+ * renderer. A renderer is shared by every output whose working format matches,
+ * so none of this may live on it: these used to be renderer fields the caller
+ * set before the frame and cleared after it, and a forgotten clear meant one
+ * monitor's frame encoded with another's curve, peak, matrix or blurred
+ * wallpaper (ADR-617). Passed by argument now, and the renderer holds it only
+ * for the duration of avk_render_frame().
+ *
+ * A zeroed plan is a valid one: no blur cache (the live path), no colour
+ * pipeline (the pre-M5 picture), no intermediate.
+ */
+struct avk_cmd;
+struct avk_frame_plan {
+	/* M4I. The output's monitor background blur cache, or NULL for the live
+	 * path. */
+	struct avk_blur_cache *blur_cache;
+	/*
+	 * M5/C7. Decode each source from its luminance domain, and (Path A) write
+	 * through the target's _SRGB view so the hardware encodes on write. Only
+	 * correct together: decode alone composites in linear and writes it as
+	 * though it were electrical (everything washes out), encode alone applies
+	 * an inverse curve to values never decoded (everything darkens).
+	 * encode_srgb is silently inert where the target has no _SRGB view --
+	 * avk_image_srgb_view() -- which is the honest answer for a 10-bit buffer,
+	 * which belongs on Path B.
+	 */
+	bool decode_enabled;
+	bool encode_srgb;
+	/*
+	 * M5/C6 (Path B). When `encode_intermediate` is set the scene composites
+	 * into IT and the output-encode pass writes `target` with
+	 * `encode_params`. `encode_full_frame` forces a whole-output frame, once
+	 * per new intermediate: it holds nothing, and the damage handed in
+	 * describes the age of the SCAN-OUT buffer, which rotates through several
+	 * while the intermediate does not.
+	 */
+	struct avk_image *encode_intermediate;
+	struct avk_encode_params encode_params;
+	bool encode_full_frame;
+	/* Optional notification for each texture command actually drawn. The
+	 * caller owns feedback delivery and failed-submit recovery. */
 	void (*sampled)(void *data, const struct avk_cmd *cmd);
 	void *sampled_data;
+};
+
+struct avk_renderer {
+	/* The plan of the frame being rendered: set on entry to avk_render_frame()
+	 * and cleared on its exit, NULL at every other time. */
+	const struct avk_frame_plan *plan;
 	/* M4A break switches; see avk_render.c. Read once at init, never in the
 	 * draw loop, so a break costs nothing when it is off. */
 	/*
@@ -682,33 +729,6 @@ struct avk_renderer {
 	uint32_t cmd_dump;
 	uint32_t dump_seg;
 	/*
-	 * M5/C7. Select a decode variant from each source's luminance domain.
-	 *
-	 * OFF BY DEFAULT, and it must stay off until the ENCODE side exists.
-	 * Decoding without encoding moves composition into linear light and then
-	 * writes those values as though they were still electrical -- every window
-	 * on screen washes out. The two halves are one change and the M5 SDR gate
-	 * is what says so: it is bit-exact with both off, must FAIL with only this
-	 * on, and must return to within a code once the encode lands.
-	 */
-	bool decode_enabled;
-	/*
-	 * M5/C7 (Path A). Render into the target's _SRGB view, so the hardware
-	 * applies the inverse sRGB EOTF on every write.
-	 *
-	 * The other half of decode_enabled, and the two are only correct together:
-	 * decode alone composites in linear and writes it as though it were
-	 * electrical (everything washes out), encode alone applies an inverse curve
-	 * to values that were never decoded (everything darkens). The M5 SDR gate
-	 * is bit-exact with both off and must be within a code with both on.
-	 *
-	 * Silently inert when the target has no _SRGB view -- see
-	 * avk_image_srgb_view(). That is the honest fallback: an output whose
-	 * scanout buffer is 10-bit has no such view on any conformant device (F11)
-	 * and belongs on Path B.
-	 */
-	bool encode_srgb;
-	/*
 	 * ── PATH A NEEDS ITS OWN PIPELINES, AND THAT IS NOT AN OPTIMISATION ───
 	 *
 	 * Dynamic rendering bakes the colour-attachment format into the pipeline,
@@ -739,29 +759,6 @@ struct avk_renderer {
 	struct avk_pipelines pipes_srgb;
 	bool pipes_srgb_ok;
 	VkFormat pipes_srgb_format;
-	/*
-	 * ── M5/C6 (PATH B). THE OUTPUT-ENCODE PASS ────────────────────────────
-	 *
-	 * Lent per frame by the caller, exactly like `blur_cache` above and for
-	 * exactly the same reason: a renderer is shared by every output using its
-	 * VkFormat, and both the intermediate and the encode constants belong to ONE
-	 * output. Leaving them attached would encode DP-1's frame with HDMI-A-1's
-	 * curve on whichever rendered second.
-	 *
-	 * When `encode_intermediate` is set, the scene composites into IT and this
-	 * pass writes the frame's `target`. The renderer's own `format` is then the
-	 * INTERMEDIATE's format (scene-linear FP16), which is what makes the blur
-	 * transients and the M4I cache follow the path without a line of their own
-	 * -- ADR-012 falls out of the existing per-format renderer selection.
-	 *
-	 * `encode_full_frame` forces a whole-output frame. Required exactly once
-	 * per intermediate: a freshly created image holds nothing, and the frame
-	 * damage handed in describes the age of the SCANOUT buffer, which rotates
-	 * through several while the intermediate does not.
-	 */
-	struct avk_image *encode_intermediate;
-	struct avk_encode_params encode_params;
-	bool encode_full_frame;
 	/*
 	 * The encode pipelines, per (target format, curve). On the RENDERER because
 	 * that is where the pipeline layout's descriptor set layout lives -- the
@@ -901,21 +898,6 @@ struct avk_renderer {
 	 * assumed.
 	 */
 	/*
-	 * WHAT THE LAST FRAME ACTUALLY REDREW, in output pixels.
-	 *
-	 * The damage the caller handed in, unioned with every blur's output damage.
-	 * A blur turns a small source change into a wider result change, and the
-	 * compositor has to tell the backend about the wider one -- reporting only
-	 * what the client damaged leaves a blurred fringe on screen until something
-	 * unrelated happens to damage it.
-	 *
-	 * Valid until the next avk_render_frame() on this renderer. That is exactly
-	 * long enough for its one caller, which reads it before rendering anything
-	 * else, and it is a deliberate alternative to writing back through the
-	 * `const struct avk_scene *` the frame was given.
-	 */
-	pixman_region32_t frame_damage;
-	/*
 	 * M4F.2C.4c. Off unless AZ_FRAME_ORACLE=1; see avk_oracle.h. Lives on the
 	 * renderer because its taps are graph passes in this renderer's frame and
 	 * its reference target must match this renderer's format.
@@ -1023,15 +1005,6 @@ struct avk_renderer {
 	 * toggle because the interesting frames are live ones and a restart to
 	 * enable a trace changes the workload being traced. */
 	uint32_t blur_chain_trace;
-	/*
-	 * M4I. The OUTPUT's monitor background blur cache, borrowed for the frame.
-	 *
-	 * A pointer and not a member: a renderer is shared by every output using
-	 * the same VkFormat, and this resource is per output. The caller sets it
-	 * before recording and it is read only during recording, so it never
-	 * becomes mutable state consulted after the snapshot.
-	 */
-	struct avk_blur_cache *blur_cache;
 	/* The producer segments' active regions, owned for the frame. Per kind:
 	 * both may be rebuilt in one frame, and one shared region would be reset
 	 * under the first segment's feet while the graph still held the pointer. */
@@ -1306,10 +1279,20 @@ void avk_render_set_damage_rect_cap(int cap);
 /* M4I. Enable or disable the monitor background blur cache at runtime, on one
  * renderer. See the note at the definition for why this is not env-only. */
 void avk_render_set_blur_cache_enabled(struct avk_renderer *renderer, bool on);
+/*
+ * `drawn`, when not NULL, receives what the frame actually redrew, in output
+ * pixels: the damage handed in, unioned with every blur's output damage. A
+ * blur turns a small source change into a wider result change, and the
+ * backend has to be told about the wider one -- reporting only what the client
+ * damaged leaves a blurred fringe on screen until something unrelated damages
+ * it.
+ */
 uint64_t avk_render_frame(struct avk_renderer *renderer,
+	const struct avk_frame_plan *plan,
 	struct avk_image *target, const struct avk_scene *scene,
 	const VkSemaphoreSubmitInfo *wait, uint32_t wait_count,
-	const VkSemaphoreSubmitInfo *signal, uint32_t signal_count);
+	const VkSemaphoreSubmitInfo *signal, uint32_t signal_count,
+	pixman_region32_t *drawn);
 
 /*
  * ── WHICH TEXELS OF EACH IMAGE THIS FRAME WILL ACTUALLY SAMPLE ──────────────

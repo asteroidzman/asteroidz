@@ -16,7 +16,6 @@
 bool avk_renderer_init(struct avk_renderer *renderer, struct avk_device *dev,
 		VkFormat format) {
 	memset(renderer, 0, sizeof(*renderer));
-	pixman_region32_init(&renderer->frame_damage);
 	renderer->dev = dev;
 	renderer->format = format;
 	avk_oracle_init(&renderer->oracle, dev);
@@ -112,7 +111,6 @@ void avk_renderer_finish(struct avk_renderer *renderer) {
 	if (renderer->dev == NULL) {
 		return;
 	}
-	pixman_region32_fini(&renderer->frame_damage);
 	avk_oracle_finish(&renderer->oracle);
 	/* Before the retire queue is drained: growth pushes old gradient buffers
 	 * onto that queue, and finishing the store destroys only the buffers the
@@ -869,7 +867,7 @@ static void az_record_compose(VkCommandBuffer cb, void *user) {
 	 * for the VUID and for why nothing noticed.
 	 */
 	struct avk_pipelines *pipes = &renderer->pipes;
-	if (renderer->encode_srgb) {
+	if (renderer->plan->encode_srgb) {
 		VkImageView srgb = avk_image_srgb_view(renderer->dev, target);
 		if (srgb != VK_NULL_HANDLE
 				&& avk_renderer_srgb_pipelines(renderer, target->format_srgb)) {
@@ -1302,7 +1300,7 @@ static void az_record_compose(VkCommandBuffer cb, void *user) {
 			 * SDR would be a confidently wrong picture. They fall through to
 			 * no decode, which is exactly what happens today.
 			 */
-			if (renderer->decode_enabled) {
+			if (renderer->plan->decode_enabled) {
 				enum avk_decode_variant v = AVK_DECODE_NONE;
 				switch (cmd->lum.tf) {
 				case AZ_TF_SRGB:    v = AVK_DECODE_SRGB;    break;
@@ -1368,7 +1366,7 @@ static void az_record_compose(VkCommandBuffer cb, void *user) {
 			 * Only meaningful when a decode variant is selected -- the
 			 * no-decode branch is the pre-M5 path and converts nothing.
 			 */
-			pc.color[1] = (renderer->decode_enabled
+			pc.color[1] = (renderer->plan->decode_enabled
 				&& cmd->lum.primaries == AZ_PRIM_BT2020) ? 1.0f : 0.0f;
 			/*
 			 * ── C7 / F5: THE PATH-A CEILING ──────────────────────────────
@@ -1383,8 +1381,8 @@ static void az_record_compose(VkCommandBuffer cb, void *user) {
 			 * produce is exactly the scale. That makes the test one comparison
 			 * rather than a list of transfer functions to keep in step.
 			 */
-			const bool needs_ceiling = renderer->decode_enabled
-				&& renderer->encode_intermediate == NULL
+			const bool needs_ceiling = renderer->plan->decode_enabled
+				&& renderer->plan->encode_intermediate == NULL
 				&& cmd->lum.scale > 1.0f;
 			pc.color[2] = needs_ceiling ? AVK_PATH_A_CEILING_KNEE : 0.0f;
 
@@ -1565,8 +1563,8 @@ static void az_record_compose(VkCommandBuffer cb, void *user) {
 			renderer->stats.draws++;
 		}
 		if (count > 0 && cmd->source != NULL && cmd->image != NULL &&
-				renderer->sampled != NULL) {
-			renderer->sampled(renderer->sampled_data, cmd);
+				renderer->plan->sampled != NULL) {
+			renderer->plan->sampled(renderer->plan->sampled_data, cmd);
 		}
 		pixman_region32_fini(&region);
 	}
@@ -1738,7 +1736,7 @@ static bool az_blur_cache_rebuild(struct avk_renderer *renderer,
 		const struct avk_blur_params *params, enum avk_blur_cache_kind kind,
 		uint64_t source_hash, VkDescriptorSet gradient_set,
 		struct avk_render_segment *seg, bool *blur_begin_marked) {
-	struct avk_blur_cache *cache = renderer->blur_cache;
+	struct avk_blur_cache *cache = renderer->plan->blur_cache;
 	const struct avk_box bounds = scene->blur_cache.bounds;
 	if (bounds.width <= 0 || bounds.height <= 0) {
 		return false;
@@ -1916,10 +1914,11 @@ static void frame_scratch_release(struct avk_render_segment *prefix_segs,
 	pixman_region32_fini(frame_damage);
 }
 
-uint64_t avk_render_frame(struct avk_renderer *renderer,
+static uint64_t render_frame(struct avk_renderer *renderer,
 		struct avk_image *target, const struct avk_scene *scene,
 		const VkSemaphoreSubmitInfo *wait, uint32_t wait_count,
-		const VkSemaphoreSubmitInfo *signal, uint32_t signal_count) {
+		const VkSemaphoreSubmitInfo *signal, uint32_t signal_count,
+		pixman_region32_t *drawn) {
 	struct avk_device *dev = renderer->dev;
 	const uint32_t width = target->extent.width;
 	const uint32_t height = target->extent.height;
@@ -2074,8 +2073,8 @@ uint64_t avk_render_frame(struct avk_renderer *renderer,
 	VkImageLayout compose_layout = target_layout;
 	VkPipeline encode_pipeline = VK_NULL_HANDLE;
 	bool path_b = false;
-	if (renderer->encode_intermediate != NULL) {
-		struct avk_image *inter = renderer->encode_intermediate;
+	if (renderer->plan->encode_intermediate != NULL) {
+		struct avk_image *inter = renderer->plan->encode_intermediate;
 		if (inter->extent.width != width || inter->extent.height != height) {
 			/* Loud rather than silent: a mismatched intermediate would map the
 			 * fullscreen triangle's [0,1] onto a different rectangle of the
@@ -2086,7 +2085,7 @@ uint64_t avk_render_frame(struct avk_renderer *renderer,
 				inter->extent.width, inter->extent.height, width, height);
 		} else {
 			encode_pipeline = avk_output_encode_pipeline(&renderer->encode,
-				target->format, renderer->encode_params.tf);
+				target->format, renderer->plan->encode_params.tf);
 			if (encode_pipeline != VK_NULL_HANDLE) {
 				r_compose = avk_graph_add_image(graph, inter, false,
 					AVK_EXIT_KEEP);
@@ -2160,7 +2159,7 @@ uint64_t avk_render_frame(struct avk_renderer *renderer,
 	 * leaves whatever the driver last left in that memory visible outside the
 	 * first frame's damage.
 	 */
-	if (path_b && renderer->encode_full_frame) {
+	if (path_b && renderer->plan->encode_full_frame) {
 		pixman_region32_union_rect(&prefix_damage, &prefix_damage, 0, 0,
 			width, height);
 		pixman_region32_union_rect(&frame_damage, &frame_damage, 0, 0,
@@ -2254,7 +2253,7 @@ uint64_t avk_render_frame(struct avk_renderer *renderer,
 			.saturation = cmd->blur_saturation,
 			.noise = cmd->blur_noise,
 			.apply_effects = cmd->blur_apply_effects,
-			.linear_src = renderer->decode_enabled,
+			.linear_src = renderer->plan->decode_enabled,
 			.darken = cmd->blur_darken,
 		};
 		struct avk_blur_damage *d = &slot->damage;
@@ -2374,7 +2373,9 @@ uint64_t avk_render_frame(struct avk_renderer *renderer,
 	pixman_region32_intersect_rect(&frame_damage, &frame_damage,
 		present_bounds.x, present_bounds.y, (unsigned)present_bounds.width,
 		(unsigned)present_bounds.height);
-	pixman_region32_copy(&renderer->frame_damage, &frame_damage);
+	if (drawn != NULL) {
+		pixman_region32_copy(drawn, &frame_damage);
+	}
 
 	/*
 	 * ── SWEEP 2: DEMAND, BACKWARD ─────────────────────────────────────────
@@ -2493,7 +2494,7 @@ uint64_t avk_render_frame(struct avk_renderer *renderer,
 	 * They did. The wallpaper did not. Validity is decided by a generation
 	 * counter and geometry, and NEVER by damage.
 	 */
-	struct avk_blur_cache *cache = renderer->blur_cache;
+	struct avk_blur_cache *cache = renderer->plan->blur_cache;
 	/*
 	 * TWO KERNELS, differing in one field. The consumer's own params carry
 	 * `darken` too, so comparing the whole struct routes a node to the right
@@ -2511,7 +2512,7 @@ uint64_t avk_render_frame(struct avk_renderer *renderer,
 			.saturation = scene->blur_cache.saturation,
 			.noise = scene->blur_cache.noise,
 			.apply_effects = scene->blur_cache.apply_effects,
-			.linear_src = renderer->decode_enabled,
+			.linear_src = renderer->plan->decode_enabled,
 			.darken = (k == AVK_BLUR_CACHE_DARK),
 		};
 	}
@@ -3152,7 +3153,7 @@ uint64_t avk_render_frame(struct avk_renderer *renderer,
 			.width = width,
 			.height = height,
 			.pipeline = encode_pipeline,
-			.params = renderer->encode_params,
+			.params = renderer->plan->encode_params,
 			/* The same region the composition segment drew: every pixel that
 			 * may have changed and no others. */
 			.damage = &frame_damage,
@@ -3276,10 +3277,10 @@ uint64_t avk_render_frame(struct avk_renderer *renderer,
 		compose->last_use = value;
 	}
 	if (path_b) {
-		struct avk_image *table = renderer->encode_params.tf == AVK_ENCODE_TF_CLUT3D
-			? renderer->encode_params.clut
-			: renderer->encode_params.tf == AVK_ENCODE_TF_LUT1D
-				? renderer->encode_params.lut : NULL;
+		struct avk_image *table = renderer->plan->encode_params.tf == AVK_ENCODE_TF_CLUT3D
+			? renderer->plan->encode_params.clut
+			: renderer->plan->encode_params.tf == AVK_ENCODE_TF_LUT1D
+				? renderer->plan->encode_params.lut : NULL;
 		if (table != NULL && table->last_use < value) {
 			table->last_use = value;
 		}
@@ -3348,4 +3349,18 @@ void avk_renderer_log_stats(const struct avk_renderer *renderer) {
 	} else {
 		avk_log(AVK_INFO, "avk.gpu_frame_us_avg=UNSUPPORTED");
 	}
+}
+
+uint64_t avk_render_frame(struct avk_renderer *renderer,
+		const struct avk_frame_plan *plan,
+		struct avk_image *target, const struct avk_scene *scene,
+		const VkSemaphoreSubmitInfo *wait, uint32_t wait_count,
+		const VkSemaphoreSubmitInfo *signal, uint32_t signal_count,
+		pixman_region32_t *drawn) {
+	static const struct avk_frame_plan none = {0};
+	renderer->plan = plan != NULL ? plan : &none;
+	uint64_t timeline = render_frame(renderer, target, scene, wait,
+		wait_count, signal, signal_count, drawn);
+	renderer->plan = NULL;
+	return timeline;
 }

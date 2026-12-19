@@ -559,7 +559,7 @@ static uint64_t az_avk_blur_prefix_px(void) {
  * Is the C6 encode pass enabled in this session, and is it FORCED?
  *
  * One reader for AZ_M5_PATH_B, because two call sites now depend on the answer
- * -- the frame path, which decides where the scene composites, and
+ * -- az_avk_compose_paths(), which decides where the scene composites, and
  * az_avk_output_supported(), which must not accept an HDR output the pass is
  * not going to run for. Those disagreeing is exactly the failure that puts
  * scene-linear values into a PQ buffer.
@@ -596,6 +596,30 @@ static bool az_avk_encode_pass_enabled(bool *forced_out) {
 		return true;
 	}
 	return v == NULL || v[0] != '0';
+}
+
+/*
+ * Which path AVK composites an output through, with both bisect handles
+ * applied. Run when the output's colour state is derived, never per frame.
+ *
+ * AZ_M5_PATH_A: unset means ON wherever C3 chose Path A (M6B/D5), so it is
+ * read for its ABSENCE as well as its value -- az_avk_env_flag() answers "is
+ * it truthy", which is false for both "unset" and "=0" and cannot tell them
+ * apart. =0 restores pre-M5 blending exactly. Path A changes WHERE the encode
+ * happens (the scan-out buffer's _SRGB view), not whether: blended pixels
+ * change because blending in linear light is what ADR-005 is for.
+ *
+ * AZ_M5_PATH_B: see az_avk_encode_pass_enabled(); =force puts a Path-A
+ * output on Path B as well.
+ */
+static void az_avk_compose_paths(const struct az_output_color_state *cs,
+		bool *path_a, bool *path_b) {
+	bool forced = false;
+	*path_b = az_avk_encode_pass_enabled(&forced)
+		&& (forced || cs->path == AZ_OUTPUT_PATH_B_ENCODE);
+	const char *a = getenv("AZ_M5_PATH_A");
+	*path_a = (a == NULL || strcmp(a, "0") != 0)
+		&& cs->path == AZ_OUTPUT_PATH_A_DIRECT_SRGB;
 }
 
 static bool az_avk_env_flag(const char *name) {
@@ -5402,9 +5426,11 @@ static void az_avk_capture_frame(struct az_avk_output *out, Monitor *m,
  * an image nothing presents.
  */
 static void az_avk_oracle_frame(struct az_avk_output *out, Monitor *m,
+		const struct avk_frame_plan *plan,
 		struct avk_image *target, const struct avk_scene *scene,
 		struct wlr_buffer *buffer, const pixman_region32_t *ring_damage,
-		const pixman_region32_t *in_damage, uint64_t timeline) {
+		const pixman_region32_t *in_damage, const pixman_region32_t *drawn,
+		uint64_t timeline) {
 	struct avk_renderer *r = &out->slot->renderer;
 	if (!r->oracle.enabled || timeline == 0) {
 		return;
@@ -5460,18 +5486,23 @@ static void az_avk_oracle_frame(struct az_avk_output *out, Monitor *m,
 	pixman_region32_union_rect(&full.damage, &full.damage, sb.x, sb.y,
 		(unsigned)sb.width, (unsigned)sb.height);
 
-	/* Saved across the reference render: the caller has already taken its copy,
-	 * but a renderer whose published damage described the reference frame would
-	 * be a trap for the next reader of it. */
-	pixman_region32_t saved_damage;
-	pixman_region32_init(&saved_damage);
-	pixman_region32_copy(&saved_damage, &r->frame_damage);
-
+	/*
+	 * The reference composites under the production frame's colour plan --
+	 * with decode or the _SRGB attachment off it differs from production on
+	 * every pixel, which once read as 18 of 20 frames divergent on a flat
+	 * background. It takes none of the per-output resources: the blur cache and
+	 * the intermediate must not be reused by a second render, a scan-out buffer
+	 * it is not decides encode_full_frame, and feedback is production's alone.
+	 */
+	const struct avk_frame_plan ref_plan = {
+		.decode_enabled = plan->decode_enabled,
+		.encode_srgb = plan->encode_srgb,
+		.encode_params = plan->encode_params,
+	};
 	avk_oracle_begin(&r->oracle, AVK_ORACLE_REFERENCE);
-	uint64_t ref_timeline = avk_render_frame(r, ref, &full, NULL, 0, NULL, 0);
+	uint64_t ref_timeline = avk_render_frame(r, &ref_plan, ref, &full, NULL, 0,
+		NULL, 0, NULL);
 	pixman_region32_fini(&full.damage);
-	pixman_region32_copy(&r->frame_damage, &saved_damage);
-	pixman_region32_fini(&saved_damage);
 	if (ref_timeline == 0
 			|| !avk_device_timeline_wait(r->dev, ref_timeline, 2000000000ULL)) {
 		wlr_log(WLR_ERROR, "oracle: reference frame %" PRIu64 " did not "
@@ -5518,8 +5549,9 @@ static void az_avk_oracle_frame(struct az_avk_output *out, Monitor *m,
 	pixman_box32_t in_ext = *pixman_region32_extents(
 		(pixman_region32_t *)in_damage);
 	int fd_rects = 0;
-	pixman_region32_rectangles(&r->frame_damage, &fd_rects);
-	pixman_box32_t fd_ext = *pixman_region32_extents(&r->frame_damage);
+	pixman_region32_rectangles((pixman_region32_t *)drawn, &fd_rects);
+	pixman_box32_t fd_ext = *pixman_region32_extents(
+		(pixman_region32_t *)drawn);
 
 	wlr_log(loud ? WLR_ERROR : WLR_DEBUG,
 		"oracle %s frame=%" PRIu64 " tf=%d raster=%ux%u buf=%d/%zu "
@@ -5619,6 +5651,669 @@ static void az_avk_sample_presented(void *data, const struct avk_cmd *cmd) {
 }
 
 /* Build an AVK frame. A failed build leaves the displayed buffer intact. */
+/*
+ * The resources one frame holds once it is past the checks that hold nothing:
+ * a swapchain buffer, the scene snapshot, and the damage ring already rotated
+ * onto that buffer. az_avk_frame_acquire() takes them all or none, and
+ * az_avk_frame_release() gives every one of them back, whatever happened in
+ * between -- so no exit from a frame can leak a buffer or leave the ring
+ * claiming a region was drawn when nothing was.
+ */
+struct az_avk_frame {
+	Monitor *m;
+	struct wlr_output_state *state;
+	struct az_avk_output *out;
+	struct az_attachment_extent att;
+	enum wl_output_transform tr;
+	struct az_presentation_extent pres;
+	bool path_a, path_b;
+	struct timespec t0, drain, acq, walk;
+
+	struct wlr_buffer *buffer;
+	struct az_avk_target *target_rec;
+	struct avk_image *target;
+	VkSemaphoreSubmitInfo waits[2 + AZ_AVK_MAX_ACQUIRE];
+	uint32_t wait_count;
+	struct avk_scene scene;
+	pixman_region32_t damage, ring_damage;
+};
+
+/* Takes the frame's buffer, snapshot and damage, or returns false holding
+ * none of them. */
+static bool az_avk_frame_acquire(struct az_avk_frame *f) {
+	Monitor *m = f->m;
+	struct wlr_output *output = m->wlr_output;
+	struct az_avk_output *out = f->out;
+	const struct az_attachment_extent att = f->att;
+
+	struct wlr_buffer *buffer = wlr_swapchain_acquire(out->swapchain);
+	if (buffer == NULL) {
+		wlr_log(WLR_ERROR, "AVK: no free buffer in %s's swapchain",
+			output->name);
+		avk.declined_frames++;
+		return false;
+	}
+	struct az_avk_target *target_rec = az_avk_target_for_buffer(buffer);
+	if (target_rec == NULL) {
+		wlr_buffer_unlock(buffer);
+		avk.declined_frames++;
+		return false;
+	}
+	struct avk_image *target = target_rec->image;
+
+	/* Is the display engine still reading it? Plus one slot per client
+	 * acquire fence collected during the walk below. */
+	f->wait_count = 0;
+	if (!az_avk_target_acquire(out, target_rec, buffer, f->waits,
+			&f->wait_count)) {
+		wlr_log(WLR_ERROR, "AVK: %s's swapchain handed back a target the "
+			"display engine has not released", output->name);
+		wlr_buffer_unlock(buffer);
+		avk.declined_frames++;
+		return false;
+	}
+
+	/* ── the snapshot ───────────────────────────────────────────────────── */
+	clock_gettime(CLOCK_MONOTONIC, &f->acq);
+	avk_scene_init(&f->scene);
+
+	/*
+	 * What has to be redrawn into THIS buffer.
+	 *
+	 * Not "what changed since the last frame" -- that would be right only for a
+	 * swapchain one buffer deep. A target that last held frame N-3 needs
+	 * everything that has changed since frame N-3, and the ring is what knows
+	 * that, per buffer, because it is keyed on the wlr_buffer itself. A buffer
+	 * it has never seen comes back fully damaged, which is exactly right for a
+	 * target whose contents are undefined.
+	 *
+	 * It is the *scene's* ring, deliberately: it tracks BUFFERS rather than
+	 * frames, so a target the renderer has not seen before comes back fully
+	 * damaged without anything here having to remember it. A second ring here
+	 * would be a second history to keep in step.
+	 *
+	 * rotate_buffer MUTATES the ring -- it moves `current` into this buffer's
+	 * entry -- so it happens after every check that can still decline the
+	 * frame, and every failure below it has to trash the ring. Rotating and
+	 * then not rendering is how a region gets acknowledged without ever being
+	 * drawn, which shows up as a stale rectangle that survives until something
+	 * else happens to damage it.
+	 */
+	/*
+	 * Taken BEFORE the rotate, so it names damage this rotate is responsible
+	 * for delivering. Read afterwards it would also catch records added between
+	 * the rotate and here, which belong to the NEXT frame -- and a lost-damage
+	 * check built on that would report a loss every time the scene was busy.
+	 */
+	uint64_t halo_recs_before = m->scene_output->halo_damage_records;
+
+	pixman_region32_init(&f->damage);
+	wlr_damage_ring_rotate_buffer(&m->scene_output->damage_ring, buffer,
+		&f->damage);
+	/*
+	 * WHAT THE RING HANDED OVER, kept apart from what is rendered.
+	 *
+	 * `damage` is about to be replaced by the renderer's own post-blur figure,
+	 * and AZ_AVK_FULL_DAMAGE may rewrite it before that.
+	 * A forensic line that printed the variable at the end would be reporting
+	 * three different quantities under one name -- which it did, and the
+	 * resulting "no frame ever received out-of-bounds damage" was true of the
+	 * post-clip figure and said nothing at all about the ring.
+	 */
+	pixman_region32_init(&f->ring_damage);
+	pixman_region32_copy(&f->ring_damage, &f->damage);
+	/*
+	 * FRAMES THAT TOOK DAMAGE FROM OUTSIDE THEIR OWN OUTPUT, counted from the
+	 * scene's own record of having routed some.
+	 *
+	 * This used to test the returned region's EXTENTS for a coordinate outside
+	 * the output, and it was the fourth instrument in M4F able to describe work
+	 * that was never done. It counted 4 frames on a run where the answer was
+	 * zero: a wlr_damage_ring cannot return an out-of-bounds rectangle at all
+	 * (rotate_buffer intersects with the buffer), so the condition could only
+	 * ever fire on an EMPTY region, whose pixman extents are a degenerate box
+	 * left over from the last intersect -- literally `-126,2..-126,2`, with a
+	 * rectangle count of zero. The assertion that cross-output damage routing
+	 * worked was passing on that.
+	 *
+	 * halo_damage_records is incremented by scene_output_damage() when it
+	 * actually records some, so a delta across this frame is the real thing.
+	 */
+	/* THE LARGEST any output has recorded, not the last one's -- a
+	 * last-writer-wins counter on a two-output desktop reports whichever
+	 * monitor rendered most recently, which is the wrong one half the time.
+	 * The invariant is zero, so a maximum states it exactly. */
+	if (m->scene_output->ring_out_of_bounds > avk.damage_ring_out_of_bounds) {
+		avk.damage_ring_out_of_bounds = m->scene_output->ring_out_of_bounds;
+	}
+	if (halo_recs_before != out->last_halo_records) {
+		avk.blur_halo_damage_frames++;
+		/*
+		 * ── HALO DAMAGE THAT WENT IN AND DID NOT COME OUT ─────────────────
+		 *
+		 * THE INVARIANT: if the scene recorded damage for this output on
+		 * behalf of a neighbour since this output last drew, this rotate must
+		 * return something. It is the whole point of recording it.
+		 *
+		 * It was violated on EVERY record until M4F.2C.4c, and silently: a
+		 * wlr_damage_ring intersects what it returns with the buffer
+		 * rectangle, so the out-of-bounds rectangles the halo path used to
+		 * record could not survive the trip. 26 records in, 0 rectangles out,
+		 * and the output rendered a frame with nothing in it while a strip of
+		 * its blur stayed stale.
+		 *
+		 * This is the counter that says so directly, rather than leaving it to
+		 * a screenshot taken after the fact -- which only catches the loss when
+		 * no later damage happens to cover the same pixels, about two runs in
+		 * three.
+		 */
+		if (!pixman_region32_not_empty(&f->damage)) {
+			avk.blur_halo_damage_lost++;
+		}
+	}
+	out->last_halo_records = halo_recs_before;
+	if (az_avk_env_flag("AZ_AVK_FULL_DAMAGE")) {
+		/* What M3b did on every frame. Kept as a switch because it is the
+		 * reference a damage test compares against: the same scene, redrawn
+		 * whole, is the only thing that can say whether the partially redrawn
+		 * one is right. */
+		pixman_region32_clear(&f->damage);
+		/* THE ATTACHMENT, because damage is an attachment-space quantity all
+		 * the way to KMS. Full damage expressed in the presentation extent
+		 * would cover a transposed rectangle on a rotated output. */
+		pixman_region32_union_rect(&f->damage, &f->damage, 0, 0,
+			att.width, att.height);
+	}
+	pixman_region32_copy(&f->scene.damage, &f->damage);
+
+	/* Cleared black underneath everything. asteroidz's own root_bg rect
+	 * normally covers the output, but a clear costs one scissored draw and
+	 * means an uncovered region is black rather than the previous frame. */
+
+	f->buffer = buffer;
+	f->target_rec = target_rec;
+	f->target = target;
+	return true;
+}
+
+/*
+ * Snapshot the scene, plan the frame and render it. Cannot fail in a way that
+ * holds anything: a frame it cannot draw comes back as timeline 0, and
+ * az_avk_frame_release() trashes it.
+ */
+static uint64_t az_avk_frame_record(struct az_avk_frame *f) {
+	Monitor *m = f->m;
+	struct wlr_output *output = m->wlr_output;
+	struct az_avk_output *out = f->out;
+	const struct az_attachment_extent att = f->att;
+	const enum wl_output_transform tr = f->tr;
+	const struct az_presentation_extent pres = f->pres;
+	const bool path_a = f->path_a, path_b = f->path_b;
+	const bool linear_compose = path_a || path_b;
+	struct wlr_buffer *buffer = f->buffer;
+	struct avk_image *target = f->target;
+	VkSemaphoreSubmitInfo *waits = f->waits;
+	uint32_t wait_count = f->wait_count;
+
+	f->scene.has_clear = true;
+	f->scene.clear_color[3] = 1.0f;
+
+	struct az_avk_walk walk = {
+		.scene = &f->scene,
+		.scale = output->scale,
+		/* The PENDING transform and the LOGICAL-orientation raster: these two
+		 * are what wlr_box_transform() needs as its source space, and a
+		 * modeset frame must use the state's transform rather than the
+		 * committed one for the same reason it uses the state's mode. */
+		.transform = tr,
+		.pres = pres,
+		.att = att,
+		.ox = m->scene_output->x,
+		.oy = m->scene_output->y,
+		.blur = wlr_scene_get_blur_data(m->scene_output->scene),
+		.mon_blur_generation = &out->blur_cache_generation,
+		.mon_blur_node = m->blur,
+		/* ADR-003: one reference for the whole scene, read once per frame. */
+		.scene_ref_nits = config.sdr_reference_luminance,
+		/* M5: whether this output composites in linear light, which decides
+		 * what a config colour means. See az_avk_scene_rgb(). */
+		.linear_compose = linear_compose,
+	};
+
+	/*
+	 * ── THE SOURCE HALO ───────────────────────────────────────────────────
+	 *
+	 * How far past this output's edge a blur presented on it can reach for its
+	 * source, in this output's own pixels. Computed ONCE per frame from the
+	 * scene's kernel, because retention has to be decided before the walk finds
+	 * the blur node that will want the pixels.
+	 *
+	 * The radius is scaled here for the same reason it is scaled at the node:
+	 * `radius` is a multiplier on a half-texel step and the texels are output
+	 * pixels. A node's own `strength` can only ever REDUCE the kernel
+	 * (blur_data_apply_strength interpolates towards no blur at all), so the
+	 * scene's value bounds every node's.
+	 *
+	 * Zero when the scene has no blur, and that is the direct path: no halo, no
+	 * retained commands, no widened source bounds, nothing for M4E's frame to
+	 * carry.
+	 */
+	/*
+	 * `config.blur` AS WELL AS THE KERNEL, and it is not redundant.
+	 *
+	 * `effects { blur { enable 0 } }` stops asteroidz creating blur NODES --
+	 * client_update_blur, layer_update_blur and popup_update_blur all consult
+	 * it -- but leaves the SCENE's kernel at whatever `passes` and `radius`
+	 * say, so is_scene_blur_enabled() stays true. Gating on the kernel alone
+	 * measured a 71 px halo and 5 retained commands on a desktop that could not
+	 * contain a single blur node, which is the direct path paying for a feature
+	 * it does not use.
+	 *
+	 * The two together are exactly "can a blur node exist here": no node can be
+	 * created without config.blur, and no node blurs anything without a kernel.
+	 */
+	if (config.blur && is_scene_blur_enabled(&walk.blur)) {
+		struct avk_blur_params kernel = {
+			.levels = walk.blur.num_passes > 0
+				? (uint32_t)walk.blur.num_passes : 0,
+			.radius = walk.blur.radius * (float)output->scale,
+		};
+		walk.halo = (int)avk_blur_support_bound(&kernel);
+		/*
+		 * Told to the SCENE too, so damage landing in the halo is recorded for
+		 * this output instead of being clipped away. Set every frame rather
+		 * than once: the kernel is configurable at runtime and the output's
+		 * scale can change, and a halo that lagged either would silently record
+		 * damage for the wrong distance.
+		 */
+		wlr_scene_output_set_blur_halo(m->scene_output, walk.halo);
+		/* IN ATTACHMENT PIXELS, because every blur write region it is
+		 * compared against is a transformed node box. Using the logical
+		 * orientation here would widen the wrong axis on a rotated output. */
+		f->scene.source_bounds = (struct avk_box){
+			-walk.halo, -walk.halo,
+			(int32_t)att.width + 2 * walk.halo,
+			(int32_t)att.height + 2 * walk.halo,
+		};
+		/* The LARGEST halo in play, not the last output's. Two outputs at
+		 * different scales compute different halos from the same kernel, and a
+		 * last-writer-wins counter reports whichever monitor happened to render
+		 * most recently -- which on a mixed-scale desktop is the wrong one half
+		 * the time. */
+		if ((uint64_t)walk.halo > avk.blur_halo_px) {
+			avk.blur_halo_px = (uint64_t)walk.halo;
+		}
+	} else {
+		/* No blur in the scene: no halo, and the fork goes back to clipping
+		 * damage to the output exactly as it always did. This is the direct
+		 * path, and it must cost nothing at all. */
+		wlr_scene_output_set_blur_halo(m->scene_output, 0);
+	}
+	az_avk_walk_children(&walk, &m->scene_output->scene->tree, 0, 0);
+	/*
+	 * THE COMMAND STREAM, ONCE, AT DEBUG.
+	 *
+	 * The node dump above says what the walk SAW; this says what it EMITTED, and
+	 * with the index each command landed at. That index is the k a blur's prefix
+	 * is replayed for -- so "the blur is at 3 and the window's surface is at 5"
+	 * is the scene-order claim stated as a fact about the stream rather than
+	 * inferred from a picture. contrib/avk-blur-walker-test.sh asserts on these
+	 * lines; a test that could only look at pixels could not tell a blur in the
+	 * wrong PLACE from a blur with the wrong SOURCE.
+	 */
+	if (az_avk_dumping()) {
+		for (size_t i = 0; i < f->scene.len; i++) {
+			const struct avk_cmd *c = &f->scene.cmds[i];
+			/* The clip's RECTANGLE COUNT, not just whether it exists. A
+			 * multi-rectangle region that arrived as one rectangle has had its
+			 * bounding box taken somewhere, and that is invisible in every
+			 * other number here. */
+			int nrects = 0;
+			if (c->has_clip) {
+				pixman_region32_rectangles(
+					(pixman_region32_t *)&c->clip, &nrects);
+			}
+			/* M5: the resolved luminance domain, on the dump line rather than
+			 * in a counter, because "which curve did THIS surface get" is a
+			 * per-command question and a total cannot answer it. A PQ client
+			 * whose domain came out sRGB is invisible in the totals -- every
+			 * other surface on the desktop is legitimately sRGB and swamps it. */
+			wlr_log(WLR_ERROR, "cmd[%zu] %s dst=%d,%d %dx%d clip=%drects%s"
+				" lum[tf=%s prim=%s scale=%.3f peak=%.3f]", i,
+				avk_cmd_kind_name(c->type),
+				c->dst.x, c->dst.y, c->dst.width, c->dst.height, nrects,
+				c->type == AVK_CMD_BLUR ? " (blur)" : "",
+				az_tf_name(c->lum.tf),
+				c->lum.primaries == AZ_PRIM_BT2020 ? "2020" : "709",
+				(double)c->lum.scale, (double)c->lum.content_peak);
+		}
+		/* One frame, whichever way it was asked for. Every output renders its
+		 * own frame, so this fires for the first one only -- which is what a
+		 * caller reading "the command stream" wants. */
+		az_avk_dump_armed = false;
+	}
+	/* Last, so it is above everything: layer-shell overlays, fullscreen
+	 * windows, the lock screen and the overview alike. A cursor drawn under
+	 * any of them is a cursor the user cannot find. */
+	az_avk_emit_cursors(&walk, output);
+	clock_gettime(CLOCK_MONOTONIC, &f->walk);
+
+	/*
+	 * BEFORE THE RECORD, AND THAT IS THE WHOLE POINT. The command list is
+	 * complete, so what each image will be sampled for is now knowable; the
+	 * frame has not been recorded, so an image that is short of it can still
+	 * be topped up. See az_avk_frame_visibility().
+	 *
+	 * The same bounds the renderer will use, source halo included: a texture
+	 * kept only because a blur reads it is sampled there too, and bounds that
+	 * stopped at the output edge would call that part invisible.
+	 */
+	{
+		struct avk_box vis_bounds = f->scene.source_bounds;
+		if (vis_bounds.width <= 0 || vis_bounds.height <= 0) {
+			vis_bounds = (struct avk_box){
+				0, 0, (int32_t)att.width, (int32_t)att.height,
+			};
+		}
+		az_avk_frame_visibility(&out->slot->renderer, &f->scene, &vis_bounds,
+			output);
+	}
+
+	/* The extra signal is the frame's completion as something exportable: a
+	 * timeline semaphore cannot become a sync_file, so a binary one rides
+	 * alongside it purely to be turned into a file descriptor a moment later. */
+	VkSemaphoreSubmitInfo signals[1] = {{
+		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+		.semaphore = avk_sync_signal_semaphore(&out->sync),
+		.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+	}};
+	/*
+	 * M4H.7. This output's deadline, refreshed every frame rather than cached:
+	 * a mode set changes the refresh, and a budget captured once would go on
+	 * scoring frames against a rate the display no longer runs at. refresh is
+	 * in mHz. A zero or absent refresh leaves the budget at 0, which DISABLES
+	 * the accounting rather than defaulting to a number -- an invented budget
+	 * scores silently and is worse than no score.
+	 */
+	int32_t refresh_mhz = output != NULL && output->current_mode != NULL
+		? output->current_mode->refresh : 0;
+	avk_timestamps_set_output(&out->slot->renderer.timestamps,
+		output != NULL ? output->name : NULL);
+	avk_timestamps_set_budget(&out->slot->renderer.timestamps,
+		refresh_mhz > 0 ? (uint64_t)(1000000000000.0 / (double)refresh_mhz) : 0);
+	avk_oracle_begin(&out->slot->renderer.oracle, AVK_ORACLE_PRODUCTION);
+	/*
+	 * ── THE FRAME PLAN ────────────────────────────────────────────────────
+	 *
+	 * Everything this frame is rendered with that belongs to THIS output: its
+	 * background blur cache, its colour path, and on Path B its intermediate
+	 * and encode constants. A renderer is shared by every output using its
+	 * VkFormat, so none of it can live on the renderer (ADR-617); it is handed
+	 * to avk_render_frame() and goes out of scope with this function.
+	 *
+	 * Decode is on for both paths: they differ only in WHERE the encode
+	 * happens (Path A through the scan-out buffer's _SRGB view, Path B in a
+	 * shader pass), never in whether the sources were decoded.
+	 */
+	struct avk_frame_plan plan = {
+		.blur_cache = &out->blur_cache,
+		.decode_enabled = path_a || path_b,
+		.encode_srgb = path_a,
+		.sampled = az_avk_sample_presented,
+		.sampled_data = m,
+	};
+	/* A colour table that cannot be uploaded refuses the frame through the
+	 * common failed-frame cleanup below, like a failed acquire import: the
+	 * swapchain buffer is held, the scene snapshot taken and the damage ring
+	 * already rotated, and an early return here would leak all three. */
+	bool tables_ok = true;
+	if (path_b) {
+		struct avk_image *had = out->encode_work.image;
+		struct avk_image *inter = avk_encode_intermediate_get(&out->encode_work,
+			out->slot->renderer.dev, &out->slot->renderer.retire,
+			VK_FORMAT_R16G16B16A16_SFLOAT,
+			target->extent.width, target->extent.height);
+		plan.encode_intermediate = inter;
+		plan.encode_full_frame = inter != NULL && inter != had;
+		/*
+		 * M6B/G2. The measured curve, uploaded only when the profile's serial
+		 * has moved -- so on every frame but the first after a profile change
+		 * this is a comparison of two integers.
+		 */
+		struct avk_image *lut = NULL;
+		if (m->color_state.encode_tf == AZ_TF_LUT1D) {
+			lut = avk_encode_lut_get(&out->encode_lut,
+				out->slot->renderer.dev, &avk.importer.upload_ring,
+				&out->slot->renderer.retire, m->icc_shaper.curve,
+				m->icc_serial);
+			if (lut == NULL) {
+				/*
+				 * REFUSE THE FRAME rather than encode without the curve:
+				 * encoding with the sRGB analytic instead would show
+				 * uncharacterised colour on a calibrated display and look
+				 * entirely plausible.
+				 */
+				tables_ok = false;
+			}
+		}
+		/*
+		 * M6C. The cube, on exactly the terms above: uploaded only when the
+		 * profile's serial has moved, and its absence REFUSES THE FRAME rather
+		 * than encoding without it.
+		 *
+		 * The refusal matters more here than it did for the curve, because there
+		 * is no second renderer left to fall back to: encoding a calibrated
+		 * display with the sRGB analytic would be plausible, permanent and
+		 * silent, where a refused frame is loud.
+		 */
+		if (m->color_state.encode_tf == AZ_TF_CLUT3D) {
+			if (m->icc_clut == NULL || avk_encode_clut_get(&out->encode_clut,
+					out->slot->renderer.dev, &avk.importer.upload_ring,
+					&out->slot->renderer.retire, m->icc_clut->rgb,
+					m->icc_clut->dim, m->icc_serial) == NULL) {
+				tables_ok = false;
+			}
+		}
+		plan.encode_params = az_avk_encode_params(m, lut,
+			&out->encode_clut);
+	}
+	/*
+	 * ── WAIT FOR THE CLIENTS THIS FRAME IS ABOUT TO READ ─────────────────
+	 *
+	 * Imported here rather than when collected, because a sync_file import is
+	 * consumed by the submission that waits on it: importing at collection
+	 * time would tie a fence to a frame that might still bail out below.
+	 *
+	 * A failed import is NOT skipped quietly. Dropping the wait would submit
+	 * a frame that reads a buffer the client is still drawing into, which is
+	 * indistinguishable from the corruption this whole path exists to remove
+	 * -- so it is counted and named.
+	 */
+	bool acquire_ok = tables_ok && !avk.frame_acquire_failed;
+	for (uint32_t i = 0; i < avk.frame_acquire_count; i++) {
+		VkSemaphore sem = avk_sync_import_sync_file(&out->sync,
+			avk.frame_acquire_fds[i]);
+		if (sem == VK_NULL_HANDLE) {
+			avk.acquire_import_fails++;
+			acquire_ok = false;
+			continue;
+		}
+		waits[wait_count++] = (VkSemaphoreSubmitInfo){
+			.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+			.semaphore = sem,
+			.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+		};
+		avk.acquire_waits++;
+	}
+	/* Owned by the import now (or closed by the failure above). */
+	avk.frame_acquire_count = 0;
+
+	/* A failed import refuses the frame like a missing colour table: timeline
+	 * 0, and az_avk_frame_release() restores the damage. Every fd above is
+	 * consumed even when one import fails. */
+	uint64_t timeline = acquire_ok
+		? avk_render_frame(&out->slot->renderer, &plan, target, &f->scene,
+			waits, wait_count, signals, 1, &f->damage) : 0;
+	/* After the frame's own damage has been taken, and before the snapshot is
+	 * released -- the reference render needs the same immutable scene. */
+	az_avk_capture_frame(out, m, target, timeline);
+	az_avk_hdr_shot(out, m, target, timeline);
+	az_avk_record_frame(out, m, target, timeline);
+	az_avk_oracle_frame(out, m, &plan, target, &f->scene, buffer,
+		&f->ring_damage, &f->scene.damage, &f->damage, timeline);
+	out->frame_seq++;
+
+	return timeline;
+}
+
+/* Give back everything az_avk_frame_acquire() took: on success the buffer
+ * goes to the output state with the damage drawn; on failure (timeline 0, or
+ * a handover that refused) the ring is trashed and the buffer unlocked. */
+static bool az_avk_frame_release(struct az_avk_frame *f, uint64_t timeline) {
+	Monitor *m = f->m;
+	struct wlr_output *output = m->wlr_output;
+	struct az_avk_output *out = f->out;
+	struct wlr_output_state *state = f->state;
+	const struct az_attachment_extent att = f->att;
+	struct wlr_buffer *buffer = f->buffer;
+	struct az_avk_target *target_rec = f->target_rec;
+
+	avk_scene_finish(&f->scene);
+	if (timeline == 0) {
+		avk.frame_surface_count = 0;
+		/* The ring has already been rotated, so the damage this frame was
+		 * going to draw is now recorded as drawn. Trashing it is the only
+		 * honest recovery: the next frame redraws everything rather than
+		 * inheriting a region nobody ever painted. */
+		wlr_damage_ring_add_whole(&m->scene_output->damage_ring);
+		pixman_region32_fini(&f->ring_damage);
+		pixman_region32_fini(&f->damage);
+		wlr_buffer_unlock(buffer);
+		avk.declined_frames++;
+		return false;
+	}
+	target_rec->state = AZ_AVK_TARGET_RENDERED;
+
+	/* Submitted. Now give the display engine something to wait on. */
+	if (!az_avk_present_handover(out, buffer, state)) {
+		/* The work is already in flight and will complete; the buffer just
+		 * never becomes a frame. The output is fully damaged so the next frame
+		 * reconstructs it -- nothing is torn, and nothing is lost but the
+		 * effort. */
+		wlr_damage_ring_add_whole(&m->scene_output->damage_ring);
+		pixman_region32_fini(&f->ring_damage);
+		pixman_region32_fini(&f->damage);
+		wlr_buffer_unlock(buffer);
+		avk.declined_frames++;
+		return false;
+	}
+
+	/* Retire whatever the GPU has finished with. Once per frame, never
+	 * blocking -- one vkGetSemaphoreCounterValue and a walk of a short list. */
+	/* The submit cost of THIS frame, taken as the delta of the renderer's
+	 * running total, so the distribution can be built without the renderer
+	 * needing to know what a histogram is. */
+	uint64_t submit_ns_now = out->slot->renderer.stats.cpu_record_ns;
+	if (submit_ns_now > out->last_submit_ns) {
+		az_avk_hist_add(&avk.gpu_submit_hist,
+			(submit_ns_now - out->last_submit_ns) / 1000, 5);
+	}
+	out->last_submit_ns = submit_ns_now;
+
+	avk_renderer_collect(&out->slot->renderer);
+	az_avk_shm_staging_reap();
+	avk_dmabuf_importer_collect(&avk.importer);
+
+	wlr_output_state_set_buffer(state, buffer);
+	/* set_buffer locks it; the reference wlr_swapchain_acquire() gave us is
+	 * ours to drop. */
+	wlr_buffer_unlock(buffer);
+
+	/*
+	 * What the BACKEND is told changed, which is a slightly different question
+	 * from what we just redrew.
+	 *
+	 * The minimal answer is "the region that differs from what is currently on
+	 * screen", and wlr_scene keeps exactly that -- but in a WLR_PRIVATE field,
+	 * and reaching into one of those to save a few pixels of blit is not a
+	 * trade worth making.
+	 *
+	 * The redraw region is the honest superset. It is damage accumulated since
+	 * THIS buffer was last presented, and the on-screen buffer was presented
+	 * more recently, so it contains the minimal answer and over-reports by at
+	 * most the last few frames' damage. Over-reporting output damage costs the
+	 * backend a little extra work and is never wrong; under-reporting leaves
+	 * stale pixels on screen.
+	 *
+	 * Containing it also matters for a second reason. wlr_scene subtracts the
+	 * committed damage from its own pending region, and
+	 * wlr_scene_output_needs_frame() is true while that region is non-empty --
+	 * so a report that did not cover it would leave the compositor rendering
+	 * frames forever on an idle desktop.
+	 */
+	wlr_output_state_set_damage(state, &f->damage);
+
+	/* Damage accounting. Both totals accumulate over the run, so
+	 * damage_pixels/output_pixels is the fraction of the desktop AVK actually
+	 * redrew -- the single number that says whether damage tracking is doing
+	 * anything at all. */
+	uint64_t damage_px = 0;
+	int rect_count = 0;
+	const pixman_box32_t *rects = pixman_region32_rectangles(&f->damage,
+		&rect_count);
+	for (int i = 0; i < rect_count; i++) {
+		damage_px += (uint64_t)(rects[i].x2 - rects[i].x1)
+			* (uint64_t)(rects[i].y2 - rects[i].y1);
+	}
+	uint64_t output_px = (uint64_t)att.width * (uint64_t)att.height;
+	avk.damage_pixels += damage_px;
+	avk.output_pixels += output_px;
+	if (damage_px >= output_px) {
+		avk.full_redraw_frames++;
+	} else {
+		avk.partial_redraw_frames++;
+	}
+	if (rect_count > (int)avk.damage_rects_max) {
+		avk.damage_rects_max = (uint64_t)rect_count;
+	}
+	pixman_region32_fini(&f->ring_damage);
+	pixman_region32_fini(&f->damage);
+
+	struct timespec frame_t1;
+	clock_gettime(CLOCK_MONOTONIC, &frame_t1);
+	uint64_t us = (uint64_t)((frame_t1.tv_sec - f->t0.tv_sec) * 1000000
+		+ (frame_t1.tv_nsec - f->t0.tv_nsec) / 1000);
+	avk.cpu_frame_us += us;
+	avk.frame_record_us = us;
+	if (us > avk.cpu_frame_us_max) {
+		avk.cpu_frame_us_max = us;
+	}
+	if (us > 20000) {
+		/* Same 20ms the slow-pack log uses: past three frames, this is why
+		 * something visibly stuttered. */
+#define AZ_US(a, b) ((uint64_t)(((b).tv_sec - (a).tv_sec) * 1000000 \
+	+ ((b).tv_nsec - (a).tv_nsec) / 1000))
+		avk_log(AVK_ERROR, "slow record on %s: %" PRIu64 "us = drain %" PRIu64
+			"us + acquire %" PRIu64 "us + walk %" PRIu64 "us + passes %"
+			PRIu64 "us", output != NULL && output->name != NULL
+				? output->name : "(output)", us,
+			AZ_US(f->t0, f->drain), AZ_US(f->drain, f->acq),
+			AZ_US(f->acq, f->walk), AZ_US(f->walk, frame_t1));
+		avk_log(AVK_ERROR, "  of which resolving client buffers: %" PRIu64
+			"us over %" PRIu64 " resolve(s) that built a new image",
+			avk.frame_resolve_ns / 1000, avk.frame_resolve_creates);
+#undef AZ_US
+	}
+	az_avk_hist_add(&avk.cpu_frame_hist, us, AZ_AVK_CPU_BUCKET_US);
+	if (output_px > 0) {
+		az_avk_hist_add(&avk.damage_permille_hist,
+			damage_px * 1000 / output_px, 2);
+	}
+
+	avk.frames++;
+	return true;
+}
+
 static bool az_avk_build_frame(Monitor *m, struct wlr_output_state *state,
 		struct wlr_color_transform *color_transform) {
 	if (!avk.active || m->scene_output == NULL) {
@@ -5796,23 +6491,7 @@ static bool az_avk_build_frame(Monitor *m, struct wlr_output_state *state,
 	 *                     anything. Not a setting -- Path A is strictly cheaper
 	 *                     where it is available.
 	 */
-	bool path_b_forced = false;
-	const bool path_b = az_avk_encode_pass_enabled(&path_b_forced)
-		&& (path_b_forced
-			|| m->color_state.path == AZ_OUTPUT_PATH_B_ENCODE);
-	/*
-	 * Path A is decided here too, and not down beside the render call where it
-	 * used to be, because the SCENE WALK needs to know. A config colour is an
-	 * electrical value and has to be decoded before it enters a linear blend
-	 * (az_avk_scene_rgb), and the walk runs long before the frame is recorded.
-	 */
-	/* Unset means ON here (D5), so the env flag is read for its ABSENCE as
-	 * well as its value -- az_avk_env_flag() answers "is it truthy", which is
-	 * false for both "unset" and "=0" and cannot tell them apart. */
-	const char *path_a_env = getenv("AZ_M5_PATH_A");
-	const bool path_a = (path_a_env == NULL || strcmp(path_a_env, "0") != 0)
-		&& m->color_state.path == AZ_OUTPUT_PATH_A_DIRECT_SRGB;
-	const bool linear_compose = path_a || path_b;
+	const bool path_a = m->compose_path_a, path_b = m->compose_path_b;
 	const VkFormat compose_format = path_b
 		? VK_FORMAT_R16G16B16A16_SFLOAT : out->vk_format;
 	if (out->slot->format != compose_format) {
@@ -5854,686 +6533,16 @@ static bool az_avk_build_frame(Monitor *m, struct wlr_output_state *state,
 		return false;
 	}
 
-	struct wlr_buffer *buffer = wlr_swapchain_acquire(out->swapchain);
-	if (buffer == NULL) {
-		wlr_log(WLR_ERROR, "AVK: no free buffer in %s's swapchain",
-			output->name);
-		avk.declined_frames++;
-		return false;
-	}
-	struct az_avk_target *target_rec = az_avk_target_for_buffer(buffer);
-	if (target_rec == NULL) {
-		wlr_buffer_unlock(buffer);
-		avk.declined_frames++;
-		return false;
-	}
-	struct avk_image *target = target_rec->image;
-
-	/* Is the display engine still reading it? Plus one slot per client
-	 * acquire fence collected during the walk below. */
-	VkSemaphoreSubmitInfo waits[2 + AZ_AVK_MAX_ACQUIRE];
-	uint32_t wait_count = 0;
-	if (!az_avk_target_acquire(out, target_rec, buffer, waits, &wait_count)) {
-		wlr_log(WLR_ERROR, "AVK: %s's swapchain handed back a target the "
-			"display engine has not released", output->name);
-		wlr_buffer_unlock(buffer);
-		avk.declined_frames++;
-		return false;
-	}
-
-	/* ── the snapshot ───────────────────────────────────────────────────── */
-	struct avk_scene scene;
-	clock_gettime(CLOCK_MONOTONIC, &ts_acq);
-	avk_scene_init(&scene);
-
-	/*
-	 * What has to be redrawn into THIS buffer.
-	 *
-	 * Not "what changed since the last frame" -- that would be right only for a
-	 * swapchain one buffer deep. A target that last held frame N-3 needs
-	 * everything that has changed since frame N-3, and the ring is what knows
-	 * that, per buffer, because it is keyed on the wlr_buffer itself. A buffer
-	 * it has never seen comes back fully damaged, which is exactly right for a
-	 * target whose contents are undefined.
-	 *
-	 * It is the *scene's* ring, deliberately: it tracks BUFFERS rather than
-	 * frames, so a target the renderer has not seen before comes back fully
-	 * damaged without anything here having to remember it. A second ring here
-	 * would be a second history to keep in step.
-	 *
-	 * rotate_buffer MUTATES the ring -- it moves `current` into this buffer's
-	 * entry -- so it happens after every check that can still decline the
-	 * frame, and every failure below it has to trash the ring. Rotating and
-	 * then not rendering is how a region gets acknowledged without ever being
-	 * drawn, which shows up as a stale rectangle that survives until something
-	 * else happens to damage it.
-	 */
-	/*
-	 * Taken BEFORE the rotate, so it names damage this rotate is responsible
-	 * for delivering. Read afterwards it would also catch records added between
-	 * the rotate and here, which belong to the NEXT frame -- and a lost-damage
-	 * check built on that would report a loss every time the scene was busy.
-	 */
-	uint64_t halo_recs_before = m->scene_output->halo_damage_records;
-
-	pixman_region32_t damage;
-	pixman_region32_init(&damage);
-	wlr_damage_ring_rotate_buffer(&m->scene_output->damage_ring, buffer,
-		&damage);
-	/*
-	 * WHAT THE RING HANDED OVER, kept apart from what is rendered.
-	 *
-	 * `damage` is about to be replaced by the renderer's own post-blur figure,
-	 * and AZ_AVK_FULL_DAMAGE may rewrite it before that.
-	 * A forensic line that printed the variable at the end would be reporting
-	 * three different quantities under one name -- which it did, and the
-	 * resulting "no frame ever received out-of-bounds damage" was true of the
-	 * post-clip figure and said nothing at all about the ring.
-	 */
-	pixman_region32_t ring_damage;
-	pixman_region32_init(&ring_damage);
-	pixman_region32_copy(&ring_damage, &damage);
-	/*
-	 * FRAMES THAT TOOK DAMAGE FROM OUTSIDE THEIR OWN OUTPUT, counted from the
-	 * scene's own record of having routed some.
-	 *
-	 * This used to test the returned region's EXTENTS for a coordinate outside
-	 * the output, and it was the fourth instrument in M4F able to describe work
-	 * that was never done. It counted 4 frames on a run where the answer was
-	 * zero: a wlr_damage_ring cannot return an out-of-bounds rectangle at all
-	 * (rotate_buffer intersects with the buffer), so the condition could only
-	 * ever fire on an EMPTY region, whose pixman extents are a degenerate box
-	 * left over from the last intersect -- literally `-126,2..-126,2`, with a
-	 * rectangle count of zero. The assertion that cross-output damage routing
-	 * worked was passing on that.
-	 *
-	 * halo_damage_records is incremented by scene_output_damage() when it
-	 * actually records some, so a delta across this frame is the real thing.
-	 */
-	/* THE LARGEST any output has recorded, not the last one's -- a
-	 * last-writer-wins counter on a two-output desktop reports whichever
-	 * monitor rendered most recently, which is the wrong one half the time.
-	 * The invariant is zero, so a maximum states it exactly. */
-	if (m->scene_output->ring_out_of_bounds > avk.damage_ring_out_of_bounds) {
-		avk.damage_ring_out_of_bounds = m->scene_output->ring_out_of_bounds;
-	}
-	if (halo_recs_before != out->last_halo_records) {
-		avk.blur_halo_damage_frames++;
-		/*
-		 * ── HALO DAMAGE THAT WENT IN AND DID NOT COME OUT ─────────────────
-		 *
-		 * THE INVARIANT: if the scene recorded damage for this output on
-		 * behalf of a neighbour since this output last drew, this rotate must
-		 * return something. It is the whole point of recording it.
-		 *
-		 * It was violated on EVERY record until M4F.2C.4c, and silently: a
-		 * wlr_damage_ring intersects what it returns with the buffer
-		 * rectangle, so the out-of-bounds rectangles the halo path used to
-		 * record could not survive the trip. 26 records in, 0 rectangles out,
-		 * and the output rendered a frame with nothing in it while a strip of
-		 * its blur stayed stale.
-		 *
-		 * This is the counter that says so directly, rather than leaving it to
-		 * a screenshot taken after the fact -- which only catches the loss when
-		 * no later damage happens to cover the same pixels, about two runs in
-		 * three.
-		 */
-		if (!pixman_region32_not_empty(&damage)) {
-			avk.blur_halo_damage_lost++;
-		}
-	}
-	out->last_halo_records = halo_recs_before;
-	if (az_avk_env_flag("AZ_AVK_FULL_DAMAGE")) {
-		/* What M3b did on every frame. Kept as a switch because it is the
-		 * reference a damage test compares against: the same scene, redrawn
-		 * whole, is the only thing that can say whether the partially redrawn
-		 * one is right. */
-		pixman_region32_clear(&damage);
-		/* THE ATTACHMENT, because damage is an attachment-space quantity all
-		 * the way to KMS. Full damage expressed in the presentation extent
-		 * would cover a transposed rectangle on a rotated output. */
-		pixman_region32_union_rect(&damage, &damage, 0, 0,
-			att.width, att.height);
-	}
-	pixman_region32_copy(&scene.damage, &damage);
-
-	/* Cleared black underneath everything. asteroidz's own root_bg rect
-	 * normally covers the output, but a clear costs one scissored draw and
-	 * means an uncovered region is black rather than the previous frame. */
-	scene.has_clear = true;
-	scene.clear_color[3] = 1.0f;
-
-	struct az_avk_walk walk = {
-		.scene = &scene,
-		.scale = output->scale,
-		/* The PENDING transform and the LOGICAL-orientation raster: these two
-		 * are what wlr_box_transform() needs as its source space, and a
-		 * modeset frame must use the state's transform rather than the
-		 * committed one for the same reason it uses the state's mode. */
-		.transform = tr,
-		.pres = pres,
-		.att = att,
-		.ox = m->scene_output->x,
-		.oy = m->scene_output->y,
-		.blur = wlr_scene_get_blur_data(m->scene_output->scene),
-		.mon_blur_generation = &out->blur_cache_generation,
-		.mon_blur_node = m->blur,
-		/* ADR-003: one reference for the whole scene, read once per frame. */
-		.scene_ref_nits = config.sdr_reference_luminance,
-		/* M5: whether this output composites in linear light, which decides
-		 * what a config colour means. See az_avk_scene_rgb(). */
-		.linear_compose = linear_compose,
+	struct az_avk_frame f = {
+		.m = m, .state = state, .out = out,
+		.att = att, .tr = tr, .pres = pres,
+		.path_a = path_a, .path_b = path_b,
+		.t0 = frame_t0, .drain = ts_drain, .acq = ts_acq, .walk = ts_walk,
 	};
-
-	/*
-	 * ── THE SOURCE HALO ───────────────────────────────────────────────────
-	 *
-	 * How far past this output's edge a blur presented on it can reach for its
-	 * source, in this output's own pixels. Computed ONCE per frame from the
-	 * scene's kernel, because retention has to be decided before the walk finds
-	 * the blur node that will want the pixels.
-	 *
-	 * The radius is scaled here for the same reason it is scaled at the node:
-	 * `radius` is a multiplier on a half-texel step and the texels are output
-	 * pixels. A node's own `strength` can only ever REDUCE the kernel
-	 * (blur_data_apply_strength interpolates towards no blur at all), so the
-	 * scene's value bounds every node's.
-	 *
-	 * Zero when the scene has no blur, and that is the direct path: no halo, no
-	 * retained commands, no widened source bounds, nothing for M4E's frame to
-	 * carry.
-	 */
-	/*
-	 * `config.blur` AS WELL AS THE KERNEL, and it is not redundant.
-	 *
-	 * `effects { blur { enable 0 } }` stops asteroidz creating blur NODES --
-	 * client_update_blur, layer_update_blur and popup_update_blur all consult
-	 * it -- but leaves the SCENE's kernel at whatever `passes` and `radius`
-	 * say, so is_scene_blur_enabled() stays true. Gating on the kernel alone
-	 * measured a 71 px halo and 5 retained commands on a desktop that could not
-	 * contain a single blur node, which is the direct path paying for a feature
-	 * it does not use.
-	 *
-	 * The two together are exactly "can a blur node exist here": no node can be
-	 * created without config.blur, and no node blurs anything without a kernel.
-	 */
-	if (config.blur && is_scene_blur_enabled(&walk.blur)) {
-		struct avk_blur_params kernel = {
-			.levels = walk.blur.num_passes > 0
-				? (uint32_t)walk.blur.num_passes : 0,
-			.radius = walk.blur.radius * (float)output->scale,
-		};
-		walk.halo = (int)avk_blur_support_bound(&kernel);
-		/*
-		 * Told to the SCENE too, so damage landing in the halo is recorded for
-		 * this output instead of being clipped away. Set every frame rather
-		 * than once: the kernel is configurable at runtime and the output's
-		 * scale can change, and a halo that lagged either would silently record
-		 * damage for the wrong distance.
-		 */
-		wlr_scene_output_set_blur_halo(m->scene_output, walk.halo);
-		/* IN ATTACHMENT PIXELS, because every blur write region it is
-		 * compared against is a transformed node box. Using the logical
-		 * orientation here would widen the wrong axis on a rotated output. */
-		scene.source_bounds = (struct avk_box){
-			-walk.halo, -walk.halo,
-			(int32_t)att.width + 2 * walk.halo,
-			(int32_t)att.height + 2 * walk.halo,
-		};
-		/* The LARGEST halo in play, not the last output's. Two outputs at
-		 * different scales compute different halos from the same kernel, and a
-		 * last-writer-wins counter reports whichever monitor happened to render
-		 * most recently -- which on a mixed-scale desktop is the wrong one half
-		 * the time. */
-		if ((uint64_t)walk.halo > avk.blur_halo_px) {
-			avk.blur_halo_px = (uint64_t)walk.halo;
-		}
-	} else {
-		/* No blur in the scene: no halo, and the fork goes back to clipping
-		 * damage to the output exactly as it always did. This is the direct
-		 * path, and it must cost nothing at all. */
-		wlr_scene_output_set_blur_halo(m->scene_output, 0);
-	}
-	az_avk_walk_children(&walk, &m->scene_output->scene->tree, 0, 0);
-	/*
-	 * THE COMMAND STREAM, ONCE, AT DEBUG.
-	 *
-	 * The node dump above says what the walk SAW; this says what it EMITTED, and
-	 * with the index each command landed at. That index is the k a blur's prefix
-	 * is replayed for -- so "the blur is at 3 and the window's surface is at 5"
-	 * is the scene-order claim stated as a fact about the stream rather than
-	 * inferred from a picture. contrib/avk-blur-walker-test.sh asserts on these
-	 * lines; a test that could only look at pixels could not tell a blur in the
-	 * wrong PLACE from a blur with the wrong SOURCE.
-	 */
-	if (az_avk_dumping()) {
-		for (size_t i = 0; i < scene.len; i++) {
-			const struct avk_cmd *c = &scene.cmds[i];
-			/* The clip's RECTANGLE COUNT, not just whether it exists. A
-			 * multi-rectangle region that arrived as one rectangle has had its
-			 * bounding box taken somewhere, and that is invisible in every
-			 * other number here. */
-			int nrects = 0;
-			if (c->has_clip) {
-				pixman_region32_rectangles(
-					(pixman_region32_t *)&c->clip, &nrects);
-			}
-			/* M5: the resolved luminance domain, on the dump line rather than
-			 * in a counter, because "which curve did THIS surface get" is a
-			 * per-command question and a total cannot answer it. A PQ client
-			 * whose domain came out sRGB is invisible in the totals -- every
-			 * other surface on the desktop is legitimately sRGB and swamps it. */
-			wlr_log(WLR_ERROR, "cmd[%zu] %s dst=%d,%d %dx%d clip=%drects%s"
-				" lum[tf=%s prim=%s scale=%.3f peak=%.3f]", i,
-				avk_cmd_kind_name(c->type),
-				c->dst.x, c->dst.y, c->dst.width, c->dst.height, nrects,
-				c->type == AVK_CMD_BLUR ? " (blur)" : "",
-				az_tf_name(c->lum.tf),
-				c->lum.primaries == AZ_PRIM_BT2020 ? "2020" : "709",
-				(double)c->lum.scale, (double)c->lum.content_peak);
-		}
-		/* One frame, whichever way it was asked for. Every output renders its
-		 * own frame, so this fires for the first one only -- which is what a
-		 * caller reading "the command stream" wants. */
-		az_avk_dump_armed = false;
-	}
-	/* Last, so it is above everything: layer-shell overlays, fullscreen
-	 * windows, the lock screen and the overview alike. A cursor drawn under
-	 * any of them is a cursor the user cannot find. */
-	az_avk_emit_cursors(&walk, output);
-	clock_gettime(CLOCK_MONOTONIC, &ts_walk);
-
-	/*
-	 * BEFORE THE RECORD, AND THAT IS THE WHOLE POINT. The command list is
-	 * complete, so what each image will be sampled for is now knowable; the
-	 * frame has not been recorded, so an image that is short of it can still
-	 * be topped up. See az_avk_frame_visibility().
-	 *
-	 * The same bounds the renderer will use, source halo included: a texture
-	 * kept only because a blur reads it is sampled there too, and bounds that
-	 * stopped at the output edge would call that part invisible.
-	 */
-	{
-		struct avk_box vis_bounds = scene.source_bounds;
-		if (vis_bounds.width <= 0 || vis_bounds.height <= 0) {
-			vis_bounds = (struct avk_box){
-				0, 0, (int32_t)att.width, (int32_t)att.height,
-			};
-		}
-		az_avk_frame_visibility(&out->slot->renderer, &scene, &vis_bounds,
-			output);
-	}
-
-	/* The extra signal is the frame's completion as something exportable: a
-	 * timeline semaphore cannot become a sync_file, so a binary one rides
-	 * alongside it purely to be turned into a file descriptor a moment later. */
-	VkSemaphoreSubmitInfo signals[1] = {{
-		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-		.semaphore = avk_sync_signal_semaphore(&out->sync),
-		.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-	}};
-	/*
-	 * M4H.7. This output's deadline, refreshed every frame rather than cached:
-	 * a mode set changes the refresh, and a budget captured once would go on
-	 * scoring frames against a rate the display no longer runs at. refresh is
-	 * in mHz. A zero or absent refresh leaves the budget at 0, which DISABLES
-	 * the accounting rather than defaulting to a number -- an invented budget
-	 * scores silently and is worse than no score.
-	 */
-	int32_t refresh_mhz = output != NULL && output->current_mode != NULL
-		? output->current_mode->refresh : 0;
-	avk_timestamps_set_output(&out->slot->renderer.timestamps,
-		output != NULL ? output->name : NULL);
-	avk_timestamps_set_budget(&out->slot->renderer.timestamps,
-		refresh_mhz > 0 ? (uint64_t)(1000000000000.0 / (double)refresh_mhz) : 0);
-	avk_oracle_begin(&out->slot->renderer.oracle, AVK_ORACLE_PRODUCTION);
-	/*
-	 * M4I. THIS OUTPUT'S background blur cache, lent to the renderer for the
-	 * frame and taken back at the end of it.
-	 *
-	 * Lent rather than owned because a renderer is shared by every output with
-	 * the same VkFormat, and this resource is per output -- leaving it attached
-	 * would let DP-1's frame sample HDMI-A-1's blurred wallpaper, at the wrong
-	 * resolution, on whichever output happened to render second. Cleared
-	 * afterwards so that a code path which forgets to set it gets a NULL and
-	 * takes the live path, rather than silently inheriting the last output's.
-	 */
-	out->slot->renderer.blur_cache = &out->blur_cache;
-	/*
-	 * ── M5 PATH A, LENT THE SAME WAY AND FOR THE SAME REASON ──────────────
-	 *
-	 * Which colour path an output takes is a property of that output, and a
-	 * renderer is shared by every output with the same VkFormat -- so leaving
-	 * these set would decode DP-1's sources on HDMI-A-1's frame the moment the
-	 * two disagreed. Cleared afterwards so a path that forgets to set them
-	 * renders the pre-M5 picture rather than inheriting the last output's.
-	 *
-	 * ── M6B/D5: ON BY DEFAULT, WHEREVER C3 CHOSE IT ──────────────────────
-	 *
-	 * It was opt-in for a milestone, on the stated grounds that it had not been
-	 * watched live rather than that it was wrong -- and "not yet watched" is a
-	 * condition that runs forever if nothing ends it. D5 ends it: Path A is the
-	 * default for 8-bit SDR outputs, with the same flag shape as AZ_M5_PATH_B.
-	 *
-	 *   unset   on wherever C3 chose Path A
-	 *   =0      off -- THE BISECT HANDLE, restoring pre-M5 blending exactly
-	 *   =1      on (the old opt-in spelling, kept working)
-	 *
-	 * What Path A changes is WHERE the encode happens, not whether: composition
-	 * blends scene-linearly through the scanout buffer's _SRGB view, so the
-	 * hardware decodes on sample and encodes on write. Storage stays 8-bit
-	 * sRGB-coded -- the same quantisation as before, neither better nor worse --
-	 * and the round trip is closed at ZERO codes by the on-GPU gate.
-	 *
-	 * BLENDED pixels do change, and that is the feature rather than a
-	 * regression: blending in linear light is what ADR-005 is for. It is also
-	 * the one thing a fixture cannot call correct or incorrect on its own, which
-	 * is why D5 gates the promotion on the operator watching it once.
-	 */
-	/*
-	 * ── PATH B, LENT THE SAME WAY ─────────────────────────────────────────
-	 *
-	 * The intermediate and the encode constants are both per OUTPUT and the
-	 * renderer is shared by every output using its VkFormat, so both are lent
-	 * for the frame and taken back after it. A forgotten clear here would encode
-	 * one monitor's frame with another's curve, peak and matrix -- which on two
-	 * SDR outputs is invisible and on an SDR/HDR pair is the whole picture.
-	 *
-	 * `encode_full_frame` is set exactly when the intermediate was just created:
-	 * it holds nothing, and the damage handed in describes the age of the
-	 * SCAN-OUT buffer, which rotates through several while this does not.
-	 */
-	/* A colour table that cannot be uploaded refuses the frame through the
-	 * common failed-frame cleanup below, like a failed acquire import: the
-	 * swapchain buffer is held, the scene snapshot taken and the damage ring
-	 * already rotated, and an early return here would leak all three. */
-	bool tables_ok = true;
-	if (path_b) {
-		struct avk_image *had = out->encode_work.image;
-		struct avk_image *inter = avk_encode_intermediate_get(&out->encode_work,
-			out->slot->renderer.dev, &out->slot->renderer.retire,
-			VK_FORMAT_R16G16B16A16_SFLOAT,
-			target->extent.width, target->extent.height);
-		out->slot->renderer.encode_intermediate = inter;
-		out->slot->renderer.encode_full_frame = inter != NULL && inter != had;
-		/*
-		 * M6B/G2. The measured curve, uploaded only when the profile's serial
-		 * has moved -- so on every frame but the first after a profile change
-		 * this is a comparison of two integers.
-		 */
-		struct avk_image *lut = NULL;
-		if (m->color_state.encode_tf == AZ_TF_LUT1D) {
-			lut = avk_encode_lut_get(&out->encode_lut,
-				out->slot->renderer.dev, &avk.importer.upload_ring,
-				&out->slot->renderer.retire, m->icc_shaper.curve,
-				m->icc_serial);
-			if (lut == NULL) {
-				/*
-				 * REFUSE THE FRAME rather than encode without the curve:
-				 * encoding with the sRGB analytic instead would show
-				 * uncharacterised colour on a calibrated display and look
-				 * entirely plausible.
-				 */
-				tables_ok = false;
-			}
-		}
-		/*
-		 * M6C. The cube, on exactly the terms above: uploaded only when the
-		 * profile's serial has moved, and its absence REFUSES THE FRAME rather
-		 * than encoding without it.
-		 *
-		 * The refusal matters more here than it did for the curve, because there
-		 * is no second renderer left to fall back to: encoding a calibrated
-		 * display with the sRGB analytic would be plausible, permanent and
-		 * silent, where a refused frame is loud.
-		 */
-		if (m->color_state.encode_tf == AZ_TF_CLUT3D) {
-			if (m->icc_clut == NULL || avk_encode_clut_get(&out->encode_clut,
-					out->slot->renderer.dev, &avk.importer.upload_ring,
-					&out->slot->renderer.retire, m->icc_clut->rgb,
-					m->icc_clut->dim, m->icc_serial) == NULL) {
-				tables_ok = false;
-			}
-		}
-		out->slot->renderer.encode_params = az_avk_encode_params(m, lut,
-			&out->encode_clut);
-	}
-	/*
-	 * DECODE IS ON FOR BOTH PATHS, and it has to be: the two paths differ only
-	 * in WHERE the encode happens (a fixed-function attachment view against a
-	 * shader pass), never in whether the sources were decoded. Decode without
-	 * encode washes every window out; encode without decode darkens everything.
-	 */
-	out->slot->renderer.decode_enabled = path_a || path_b;
-	out->slot->renderer.encode_srgb = path_a;
-	/*
-	 * ── WAIT FOR THE CLIENTS THIS FRAME IS ABOUT TO READ ─────────────────
-	 *
-	 * Imported here rather than when collected, because a sync_file import is
-	 * consumed by the submission that waits on it: importing at collection
-	 * time would tie a fence to a frame that might still bail out below.
-	 *
-	 * A failed import is NOT skipped quietly. Dropping the wait would submit
-	 * a frame that reads a buffer the client is still drawing into, which is
-	 * indistinguishable from the corruption this whole path exists to remove
-	 * -- so it is counted and named.
-	 */
-	bool acquire_ok = tables_ok && !avk.frame_acquire_failed;
-	for (uint32_t i = 0; i < avk.frame_acquire_count; i++) {
-		VkSemaphore sem = avk_sync_import_sync_file(&out->sync,
-			avk.frame_acquire_fds[i]);
-		if (sem == VK_NULL_HANDLE) {
-			avk.acquire_import_fails++;
-			acquire_ok = false;
-			continue;
-		}
-		waits[wait_count++] = (VkSemaphoreSubmitInfo){
-			.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-			.semaphore = sem,
-			.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-		};
-		avk.acquire_waits++;
-	}
-	/* Owned by the import now (or closed by the failure above). */
-	avk.frame_acquire_count = 0;
-
-	/* Use the common failed-frame cleanup below, including damage restoration.
-	 * Every fd above is consumed even when one import fails. */
-	/* Sample only commands the renderer actually draws, including blur
-	 * sources. Keep this hook off for capture/oracle replays. */
-	out->slot->renderer.sampled = az_avk_sample_presented;
-	out->slot->renderer.sampled_data = m;
-	uint64_t timeline = acquire_ok
-		? avk_render_frame(&out->slot->renderer, target, &scene,
-			waits, wait_count, signals, 1) : 0;
-	out->slot->renderer.sampled = NULL;
-	out->slot->renderer.sampled_data = NULL;
-	/*
-	 * ── decode_enabled AND encode_srgb OUTLIVE THE PRODUCTION RENDER ──────
-	 *
-	 * They are cleared AFTER the oracle below, not here, because the oracle's
-	 * reference render is part of this frame's work and has to composite under
-	 * the same conditions. Cleared here, the reference frame ran with decode
-	 * OFF and no _SRGB attachment while production ran with both ON -- so every
-	 * pixel of every frame differed and the oracle reported 18 of 20 frames
-	 * divergent, WRONG=480000, worst 42 codes on a flat background.
-	 *
-	 * The instrument was disagreeing with itself. It went unnoticed for as long
-	 * as Path A was opt-in and appeared the moment M6B/D5 made it the default,
-	 * which is the same way the Path A fixture's own control arm was caught.
-	 *
-	 * The other three below are still cleared here: the intermediate and the
-	 * blur cache are per-output resources the reference render must NOT reuse,
-	 * and encode_full_frame describes a scan-out buffer the reference is not.
-	 */
-	out->slot->renderer.encode_intermediate = NULL;
-	out->slot->renderer.encode_full_frame = false;
-	out->slot->renderer.blur_cache = NULL;
-	/*
-	 * WHAT THE FRAME REDREW, WHICH MAY BE MORE THAN WHAT WAS HANDED IN.
-	 *
-	 * A blur turns a small source change into a wider result change: M4F.2B's
-	 * forward sweep grows the damage by every blur's output damage, and the
-	 * region below is what the backend, the accounting and wlr_scene's own
-	 * pending-damage bookkeeping are all told about. Reading `damage` here
-	 * instead would report the pre-blur figure and leave a stale blurred fringe
-	 * on screen until something unrelated damaged it.
-	 *
-	 * Taken before avk_scene_finish() only because it is convenient to keep the
-	 * two together; the region lives on the renderer, not the scene.
-	 */
-	if (timeline != 0) {
-		pixman_region32_copy(&damage, &out->slot->renderer.frame_damage);
-	}
-	/* After the frame's own damage has been taken, and before the snapshot is
-	 * released -- the reference render needs the same immutable scene. */
-	az_avk_capture_frame(out, m, target, timeline);
-	az_avk_hdr_shot(out, m, target, timeline);
-	az_avk_record_frame(out, m, target, timeline);
-	az_avk_oracle_frame(out, m, target, &scene, buffer, &ring_damage,
-		&scene.damage, timeline);
-	/* Now: the reference render is done and nothing else this frame composites.
-	 * A path that forgets to set them next frame renders the pre-M5 picture
-	 * rather than inheriting this output's, which is the property the original
-	 * placement was protecting. */
-	out->slot->renderer.decode_enabled = false;
-	out->slot->renderer.encode_srgb = false;
-	out->frame_seq++;
-
-	avk_scene_finish(&scene);
-	if (timeline == 0) {
-		avk.frame_surface_count = 0;
-		/* The ring has already been rotated, so the damage this frame was
-		 * going to draw is now recorded as drawn. Trashing it is the only
-		 * honest recovery: the next frame redraws everything rather than
-		 * inheriting a region nobody ever painted. */
-		wlr_damage_ring_add_whole(&m->scene_output->damage_ring);
-		pixman_region32_fini(&ring_damage);
-		pixman_region32_fini(&damage);
-		wlr_buffer_unlock(buffer);
-		avk.declined_frames++;
+	if (!az_avk_frame_acquire(&f)) {
 		return false;
 	}
-	target_rec->state = AZ_AVK_TARGET_RENDERED;
-
-	/* Submitted. Now give the display engine something to wait on. */
-	if (!az_avk_present_handover(out, buffer, state)) {
-		/* The work is already in flight and will complete; the buffer just
-		 * never becomes a frame. The output is fully damaged so the next frame
-		 * reconstructs it -- nothing is torn, and nothing is lost but the
-		 * effort. */
-		wlr_damage_ring_add_whole(&m->scene_output->damage_ring);
-		pixman_region32_fini(&ring_damage);
-		pixman_region32_fini(&damage);
-		wlr_buffer_unlock(buffer);
-		avk.declined_frames++;
-		return false;
-	}
-
-	/* Retire whatever the GPU has finished with. Once per frame, never
-	 * blocking -- one vkGetSemaphoreCounterValue and a walk of a short list. */
-	/* The submit cost of THIS frame, taken as the delta of the renderer's
-	 * running total, so the distribution can be built without the renderer
-	 * needing to know what a histogram is. */
-	uint64_t submit_ns_now = out->slot->renderer.stats.cpu_record_ns;
-	if (submit_ns_now > out->last_submit_ns) {
-		az_avk_hist_add(&avk.gpu_submit_hist,
-			(submit_ns_now - out->last_submit_ns) / 1000, 5);
-	}
-	out->last_submit_ns = submit_ns_now;
-
-	avk_renderer_collect(&out->slot->renderer);
-	az_avk_shm_staging_reap();
-	avk_dmabuf_importer_collect(&avk.importer);
-
-	wlr_output_state_set_buffer(state, buffer);
-	/* set_buffer locks it; the reference wlr_swapchain_acquire() gave us is
-	 * ours to drop. */
-	wlr_buffer_unlock(buffer);
-
-	/*
-	 * What the BACKEND is told changed, which is a slightly different question
-	 * from what we just redrew.
-	 *
-	 * The minimal answer is "the region that differs from what is currently on
-	 * screen", and wlr_scene keeps exactly that -- but in a WLR_PRIVATE field,
-	 * and reaching into one of those to save a few pixels of blit is not a
-	 * trade worth making.
-	 *
-	 * The redraw region is the honest superset. It is damage accumulated since
-	 * THIS buffer was last presented, and the on-screen buffer was presented
-	 * more recently, so it contains the minimal answer and over-reports by at
-	 * most the last few frames' damage. Over-reporting output damage costs the
-	 * backend a little extra work and is never wrong; under-reporting leaves
-	 * stale pixels on screen.
-	 *
-	 * Containing it also matters for a second reason. wlr_scene subtracts the
-	 * committed damage from its own pending region, and
-	 * wlr_scene_output_needs_frame() is true while that region is non-empty --
-	 * so a report that did not cover it would leave the compositor rendering
-	 * frames forever on an idle desktop.
-	 */
-	wlr_output_state_set_damage(state, &damage);
-
-	/* Damage accounting. Both totals accumulate over the run, so
-	 * damage_pixels/output_pixels is the fraction of the desktop AVK actually
-	 * redrew -- the single number that says whether damage tracking is doing
-	 * anything at all. */
-	uint64_t damage_px = 0;
-	int rect_count = 0;
-	const pixman_box32_t *rects = pixman_region32_rectangles(&damage,
-		&rect_count);
-	for (int i = 0; i < rect_count; i++) {
-		damage_px += (uint64_t)(rects[i].x2 - rects[i].x1)
-			* (uint64_t)(rects[i].y2 - rects[i].y1);
-	}
-	uint64_t output_px = (uint64_t)att.width * (uint64_t)att.height;
-	avk.damage_pixels += damage_px;
-	avk.output_pixels += output_px;
-	if (damage_px >= output_px) {
-		avk.full_redraw_frames++;
-	} else {
-		avk.partial_redraw_frames++;
-	}
-	if (rect_count > (int)avk.damage_rects_max) {
-		avk.damage_rects_max = (uint64_t)rect_count;
-	}
-	pixman_region32_fini(&ring_damage);
-	pixman_region32_fini(&damage);
-
-	struct timespec frame_t1;
-	clock_gettime(CLOCK_MONOTONIC, &frame_t1);
-	uint64_t us = (uint64_t)((frame_t1.tv_sec - frame_t0.tv_sec) * 1000000
-		+ (frame_t1.tv_nsec - frame_t0.tv_nsec) / 1000);
-	avk.cpu_frame_us += us;
-	avk.frame_record_us = us;
-	if (us > avk.cpu_frame_us_max) {
-		avk.cpu_frame_us_max = us;
-	}
-	if (us > 20000) {
-		/* Same 20ms the slow-pack log uses: past three frames, this is why
-		 * something visibly stuttered. */
-#define AZ_US(a, b) ((uint64_t)(((b).tv_sec - (a).tv_sec) * 1000000 \
-	+ ((b).tv_nsec - (a).tv_nsec) / 1000))
-		avk_log(AVK_ERROR, "slow record on %s: %" PRIu64 "us = drain %" PRIu64
-			"us + acquire %" PRIu64 "us + walk %" PRIu64 "us + passes %"
-			PRIu64 "us", output != NULL && output->name != NULL
-				? output->name : "(output)", us,
-			AZ_US(frame_t0, ts_drain), AZ_US(ts_drain, ts_acq),
-			AZ_US(ts_acq, ts_walk), AZ_US(ts_walk, frame_t1));
-		avk_log(AVK_ERROR, "  of which resolving client buffers: %" PRIu64
-			"us over %" PRIu64 " resolve(s) that built a new image",
-			avk.frame_resolve_ns / 1000, avk.frame_resolve_creates);
-#undef AZ_US
-	}
-	az_avk_hist_add(&avk.cpu_frame_hist, us, AZ_AVK_CPU_BUCKET_US);
-	if (output_px > 0) {
-		az_avk_hist_add(&avk.damage_permille_hist,
-			damage_px * 1000 / output_px, 2);
-	}
-
-	avk.frames++;
-	return true;
+	return az_avk_frame_release(&f, az_avk_frame_record(&f));
 }
 
 /* ── taking ownership at commit ─────────────────────────────────────────── */

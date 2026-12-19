@@ -16,6 +16,10 @@ _Avoid_: direct scanout, passthrough
 A presentation where asteroidz draws the frame itself from the scene.
 _Avoid_: rendered frame, normal frame
 
+**Frame plan**:
+What one output's composited frame is drawn with that belongs to that output: its colour path, its blur cache, and its encode settings. Every frame has one, and it never carries over to another output's frame.
+_Avoid_: frame options, lent state
+
 **Torn**:
 A presentation whose flip does not wait for vblank, so the display may switch buffers mid-refresh.
 _Avoid_: async flip, immediate

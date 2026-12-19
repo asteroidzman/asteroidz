@@ -519,8 +519,8 @@ static void report_composition(struct avk_device *dev, const char *png_path) {
 	avk_cmd_set_clip(clipped, &visible);
 	pixman_region32_fini(&visible);
 
-	uint64_t value = avk_render_frame(&renderer, target, &scene, NULL, 0,
-		NULL, 0);
+	uint64_t value = avk_render_frame(&renderer, NULL, target, &scene, NULL, 0,
+		NULL, 0, NULL);
 	if (value == 0 || !avk_device_timeline_wait(dev, value, 5000000000ULL)) {
 		bad("composition failed");
 		avk_scene_finish(&scene);
