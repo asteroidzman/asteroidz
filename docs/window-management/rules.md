@@ -63,9 +63,9 @@ global setting is off.
 | `title` | string | Any | Match by window title, supports regex |
 | `toplevel_tag` | string | Any | Match by the tag a client set via xdg-toplevel-tag-v1, supports regex |
 | `isfloating` | integer | `0` / `1` | Force floating state |
-| `isfullscreen` | integer | `0` / `1` | Force fullscreen state |
+| `isfullscreen` / `open-fullscreen` | integer | `0` / `1` | Open fullscreen. `0` opens it un-fullscreened even if the app asks to open fullscreen; unset, the app's own request decides |
 | `isfakefullscreen` | integer | `0` / `1` | Force fake-fullscreen state (window stays constrained) |
-| `ismaximizescreen` / `open-maximized` | integer | `0` / `1` | Open maximized: fills the work area, keeping the bar and gaps. Works on floating windows too; fullscreen wins if both are set |
+| `ismaximizescreen` / `open-maximized` | integer | `0` / `1` | Open maximized: fills the work area, keeping the bar and gaps. Works on floating windows too; fullscreen wins if both are set. `0` refuses an app's request to open maximized; unset, the request is honoured unless `ignore-maximize` (the default) |
 | `isglobal` | integer | `0` / `1` | Open as global window (sticky across tags) |
 | `ispinned` | integer | `0` / `1` | Open pinned: forced floating, kept on top and visible on every tag of its monitor |
 | `isoverlay` | integer | `0` / `1` | Make it always in top layer |
@@ -514,7 +514,7 @@ first, and the matching rules are then applied over that.
 
 ### What a reload deliberately does not re-apply
 
-Ten properties describe how a window **opened**, or state the user can change at
+Eleven properties describe how a window **opened**, or state the user can change at
 runtime. Re-asserting them on every reload would undo the user's own actions,
 so they apply at map time only:
 
@@ -524,7 +524,10 @@ so they apply at map time only:
 | `open-silent`, `tag-silent` | describe the open *event*; there is no open event during a reload |
 | `scratchpad`, `global`, `unglobal`, `overlay`, `pinned` | the user toggles these at runtime, and a reload must not silently revert a live choice |
 
-To change one of those for an existing window, close and reopen it.
+To change one of those for an existing window, close and reopen it. The same
+holds for `monitor`, `tags`, `width`, `height`, `offset-x`, `offset-y` and
+`special-workspace` below; `asteroidz -S` checks this list against what a reload
+actually does.
 
 ### Monitor and tag assignment
 

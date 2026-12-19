@@ -125,6 +125,22 @@ int main(void) {
 	assert(az_ws_layer(st(FLOAT_, AZ_SIZE_FULLSCREEN), true) ==
 		   AZ_WS_LAYER_OVERLAY);
 
+	/* the opening size: rule wins, silent defers, fullscreen beats maximized */
+	const enum az_size_mode N = AZ_SIZE_NORMAL, M = AZ_SIZE_MAXIMIZED,
+							F = AZ_SIZE_FULLSCREEN;
+	assert(az_ws_opening_size(N, -1, -1, false, false) == N);
+	assert(az_ws_opening_size(N, 1, -1, false, false) == F);
+	assert(az_ws_opening_size(N, -1, 1, false, false) == M);
+	assert(az_ws_opening_size(N, 1, 1, false, false) == F);
+	assert(az_ws_opening_size(N, -1, -1, true, false) == F);
+	assert(az_ws_opening_size(N, 0, -1, true, false) == N); /* rule says no */
+	assert(az_ws_opening_size(N, -1, -1, false, true) == M);
+	assert(az_ws_opening_size(N, -1, 0, false, true) == N); /* rule says no */
+	assert(az_ws_opening_size(N, -1, 1, true, false) == F); /* fs beats max */
+	assert(az_ws_opening_size(F, -1, -1, false, false) == F); /* swallowed */
+	assert(az_ws_opening_size(M, -1, -1, false, false) == M);
+	assert(az_ws_opening_size(F, 0, -1, false, false) == N);
+
 	printf("window-state: ok\n");
 	return 0;
 }

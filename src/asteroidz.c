@@ -2486,6 +2486,9 @@ static void az_cursor_theme_replaced(void);
 #include "config/parse_config.h"
 /* After parse_config.h: the self-check drives set_value_default,
  * override_config and parse_option directly. */
+static void apply_rule_properties(Client *c, const ConfigWinRule *r,
+		bool live);
+static void client_reset_rule_properties(Client *c);
 #include "config/config-schema-check.h"
 
 static struct wl_signal asteroidz_print_status;
@@ -3727,14 +3730,15 @@ int32_t scroller_edge_scroll_timeout(void *data) {
 /*
  * ── WHAT A RULE MEANS ON A WINDOW THAT IS ALREADY OPEN ────────────────────
  *
- * `live` is a config reload re-applying rules to mapped clients, and eleven of
- * these must not be re-applied there. They are not ongoing properties:
+ * `live` is a config reload re-applying rules to mapped clients, and the
+ * schema's map_only fields must not be re-applied there (`asteroidz -S`
+ * checks this function against that column). They are not ongoing properties:
  *
- *   isfloating, isfullscreen, isfakefullscreen,
- *   ismaximizescreen                             how the window OPENED. A rule
- *     saying open-fullscreen means open fullscreen, not "be fullscreen
- *     forever" -- re-asserting it would drag a window the user had since
- *     tiled back to fullscreen on every reload.
+ *   isfloating, isfakefullscreen                 how the window OPENED. A rule
+ *     saying open-floating means open floating, not "be floating forever" --
+ *     re-asserting it would drag a window the user had since tiled back out
+ *     on every reload. The size mode (isfullscreen, ismaximizescreen) is not
+ *     applied here at all: applyrules() decides it once, after setmon.
  *   isopensilent, istagsilent                    describe the open EVENT, and
  *     there is no open event to be silent about here.
  *   isnamedscratchpad, isglobal, isunglobal,
@@ -3778,13 +3782,7 @@ static void apply_rule_properties(Client *c, const ConfigWinRule *r,
 		APPLY_INT_PROP(c, r, isfloating);
 	}
 	if (!live) {
-		APPLY_INT_PROP(c, r, isfullscreen);
-	}
-	if (!live) {
 		APPLY_INT_PROP(c, r, isfakefullscreen);
-	}
-	if (!live) {
-		APPLY_INT_PROP(c, r, ismaximizescreen);
 	}
 	APPLY_INT_PROP(c, r, isnoborder);
 	APPLY_INT_PROP(c, r, isnoshadow);
@@ -3899,6 +3897,9 @@ void applyrules(Client *c) {
 	/* rule matching */
 	const char *appid, *title;
 	uint32_t i, newtags = 0;
+	/* the last matching rule that says, -1 if none does: the opening size is
+	 * decided once, after setmon, by az_ws_opening_size() */
+	int32_t rule_fullscreen = -1, rule_maximized = -1;
 	const ConfigWinRule *r;
 	Monitor *m = NULL;
 	Client *fc = NULL;
@@ -3935,6 +3936,10 @@ void applyrules(Client *c) {
 
 		// set general properties
 		apply_rule_properties(c, r, false);
+		if (r->isfullscreen >= 0)
+			rule_fullscreen = r->isfullscreen;
+		if (r->ismaximizescreen >= 0)
+			rule_maximized = r->ismaximizescreen;
 
 		// // set tags
 		if (r->tags > 0) {
@@ -4003,7 +4008,7 @@ void applyrules(Client *c) {
 	}
 
 	/* float layout: windows on such a tag open floating */
-	if (mon && !c->isfloating && !c->isfullscreen &&
+	if (mon && !c->isfloating && rule_fullscreen <= 0 &&
 		mon->pertag
 				->ltidxs[c->tags ? get_tags_first_tag_num(c->tags)
 								 : mon->pertag->curtag]
@@ -4068,9 +4073,6 @@ void applyrules(Client *c) {
 		}
 	}
 
-	int32_t fullscreen_state_backup =
-		c->isfullscreen || client_wants_fullscreen(c);
-
 	bool should_init_get_focus =
 		!c->isopensilent &&
 		!(client_is_x11_popup(c) && client_should_ignore_focus(c)) && mon &&
@@ -4098,7 +4100,24 @@ void applyrules(Client *c) {
 		view_in_mon(&(Arg){.ui = c->tags}, true, c->mon, true);
 	}
 
-	setfullscreen(c, fullscreen_state_backup, true);
+	/* One opening request for the size mode, now that the window has its
+	 * monitor to be sized against. */
+	switch (az_ws_opening_size(client_window_state(c).size, rule_fullscreen,
+							   rule_maximized, client_wants_fullscreen(c),
+							   !c->ignore_maximize &&
+								   client_request_maximize(c, NULL))) {
+	case AZ_SIZE_FULLSCREEN:
+		setfullscreen(c, 1, true);
+		break;
+	case AZ_SIZE_MAXIMIZED:
+		setmaximizescreen(c, 1, true);
+		break;
+	case AZ_SIZE_NORMAL:
+		setfullscreen(c, 0, true);
+		if (c->ismaximizescreen) /* a swallowed maximized terminal */
+			setmaximizescreen(c, 0, true);
+		break;
+	}
 
 	if (c->isfakefullscreen) {
 		setfakefullscreen(c, 1);

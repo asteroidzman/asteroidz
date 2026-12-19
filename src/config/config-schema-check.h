@@ -408,6 +408,68 @@ static void rule_schema_self_check(void) {
 		rule_check_fail(NULL, "a match-only rule did not parse", NULL, NULL);
 	}
 	free(scratch.window_rules);
+
+	/* ---- map-only and reset, through the real apply and reset ----
+	 *
+	 * A reload resets a window's rule properties and re-applies its rules with
+	 * live set. So for every field: map-only means a live apply leaves the
+	 * window untouched; otherwise a live apply changes it AND the reset puts
+	 * back exactly what was there -- a property the reset forgets is one a
+	 * rule can add live but never take away. Compared over the whole Client,
+	 * so a field written somewhere unexpected is caught too. */
+	Client *base = calloc(1, sizeof(*base));
+	Client *probe_c = calloc(1, sizeof(*probe_c));
+	client_reset_rule_properties(base);
+	for (size_t i = 0; i < RULE_SCHEMA_COUNT; i++) {
+		const RuleField *f = &rule_schema[i];
+		if (f->type == RULE_BIND || f->type == RULE_MATCH)
+			continue;
+		/* Two values, because some fields' reset value IS the obvious
+		 * probe (ignore-maximize resets to 1). One of them must show. */
+		const char *values[2];
+		switch (f->type) {
+		case RULE_FLOAT:
+			values[0] = "0.5", values[1] = "0.25";
+			break;
+		case RULE_ENUM:
+			values[0] = f->members[0].name, values[1] = f->members[0].name;
+			break;
+		case RULE_STRING:
+			values[0] = values[1] = "asteroidz-probe";
+			break;
+		default:
+			values[0] = "1", values[1] = "0";
+		}
+		bool changed = false, restored = true;
+		for (int v = 0; v < 2; v++) {
+			ConfigWinRule r;
+			rule_init(&r);
+			rule_parse(&r, f, values[v]);
+			memcpy(probe_c, base, sizeof(*base));
+			apply_rule_properties(probe_c, &r, true);
+			if (memcmp(probe_c, base, sizeof(*base))) {
+				changed = true;
+				client_reset_rule_properties(probe_c);
+				if (memcmp(probe_c, base, sizeof(*base)))
+					restored = false;
+			}
+			if (f->type == RULE_STRING || f->type == RULE_ENUM)
+				free(*(char **)rule_field_ptr(&r, f));
+		}
+		if (f->map_only && changed)
+			rule_check_fail(f, "is map-only but a reload re-applies it", NULL,
+							NULL);
+		else if (!f->map_only && !changed)
+			rule_check_fail(f, "is not map-only but a reload never applies it",
+							NULL, NULL);
+		else if (!f->map_only && !restored)
+			rule_check_fail(f, "a reload cannot take it away: the reset misses it",
+							NULL, NULL);
+		else
+			schema_check_count++;
+	}
+	free(base);
+	free(probe_c);
 }
 
 /* One rule field per line. Same reason

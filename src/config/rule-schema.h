@@ -26,8 +26,9 @@
  *     through parse_option and read back through its own offset, so a wrong
  *     offset or type is a red test rather than a rule that silently sets its
  *     neighbour.
- *   - what a dynamic check cannot cover -- a key `parse_option` handles that
- *     is MISSING here -- is a comparison of `-R` against the parser, by hand.
+ *   - a key the parser handles that is MISSING here cannot happen any more:
+ *     rule_parse() over this table IS the windowrule parser.
+ *   - `-S` also drives the real apply and reload reset, checking map_only.
  *
  * Writing it turned up drift that had been there a while: six fields the parser
  * accepts were in no documentation at all (force_hdr, isnotitlebar, nofocus,
@@ -39,6 +40,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef enum {
@@ -85,6 +87,12 @@ typedef struct {
 	double min, max;
 	const RuleEnumMember *members;
 	size_t n_members;
+	/* Applies only as the window opens, never again on a reload. True for
+	 * how it opens (placement, size mode, tag, monitor, geometry) and for the
+	 * attributes the user toggles at runtime, which a reload re-asserting the
+	 * rule would silently undo. `asteroidz -S` checks it against
+	 * apply_rule_properties() from both sides. */
+	bool map_only;
 } RuleField;
 
 typedef struct {
@@ -177,32 +185,32 @@ static const RuleField rule_schema[] = {
 /* ===== state ===== */
 {"isfloating", "open-floating", "state", "Open floating",
  "Open the window floating rather than tiled.",
- RULE_TRISTATE, offsetof(ConfigWinRule, isfloating), 0, 1, NULL, 0},
+ RULE_TRISTATE, offsetof(ConfigWinRule, isfloating), 0, 1, NULL, 0, true},
 {"isfullscreen", "open-fullscreen", "state", "Open fullscreen",
  "Open the window fullscreen.",
- RULE_TRISTATE, offsetof(ConfigWinRule, isfullscreen), 0, 1, NULL, 0},
+ RULE_TRISTATE, offsetof(ConfigWinRule, isfullscreen), 0, 1, NULL, 0, true},
 {"isfakefullscreen", "open-fake-fullscreen", "state", "Open fake fullscreen",
  "Tell the window it is fullscreen while keeping it inside its tile. Games and "
  "video players change their rendering path when told; this gets that without "
  "giving up the layout.",
- RULE_TRISTATE, offsetof(ConfigWinRule, isfakefullscreen), 0, 1, NULL, 0},
+ RULE_TRISTATE, offsetof(ConfigWinRule, isfakefullscreen), 0, 1, NULL, 0, true},
 {"ismaximizescreen", "open-maximized", "state", "Open maximized",
  "Open the window maximized: it fills the work area, keeping the bar and gaps. "
  "Works for floating windows too.",
- RULE_TRISTATE, offsetof(ConfigWinRule, ismaximizescreen), 0, 1, NULL, 0},
+ RULE_TRISTATE, offsetof(ConfigWinRule, ismaximizescreen), 0, 1, NULL, 0, true},
 {"ispinned", "pinned", "state", "Pinned",
  "Forced floating, kept above everything, and visible on every tag of its "
  "monitor.",
- RULE_TRISTATE, offsetof(ConfigWinRule, ispinned), 0, 1, NULL, 0},
+ RULE_TRISTATE, offsetof(ConfigWinRule, ispinned), 0, 1, NULL, 0, true},
 {"isoverlay", "overlay", "state", "Overlay",
  "Keep the window in the top layer, above ordinary windows.",
- RULE_TRISTATE, offsetof(ConfigWinRule, isoverlay), 0, 1, NULL, 0},
+ RULE_TRISTATE, offsetof(ConfigWinRule, isoverlay), 0, 1, NULL, 0, true},
 {"isopensilent", "open-silent", "state", "Open without focus",
  "Map the window without giving it focus.",
- RULE_TRISTATE, offsetof(ConfigWinRule, isopensilent), 0, 1, NULL, 0},
+ RULE_TRISTATE, offsetof(ConfigWinRule, isopensilent), 0, 1, NULL, 0, true},
 {"istagsilent", "tag-silent", "state", "Do not steal the view",
  "Do not switch to the window's tag when it opens on one you are not looking at.",
- RULE_TRISTATE, offsetof(ConfigWinRule, istagsilent), 0, 1, NULL, 0},
+ RULE_TRISTATE, offsetof(ConfigWinRule, istagsilent), 0, 1, NULL, 0, true},
 {"nofocus", "no-focus", "state", "Never focus",
  "Refuse focus entirely. For overlays and pets that should never take the "
  "keyboard -- distinct from `open-silent`, which only declines focus at map.",
@@ -236,33 +244,33 @@ static const RuleField rule_schema[] = {
  RULE_TRISTATE, offsetof(ConfigWinRule, isnosizehint), 0, 1, NULL, 0},
 {"isglobal", "global", "state", "Global",
  "Show the window on every tag.",
- RULE_TRISTATE, offsetof(ConfigWinRule, isglobal), 0, 1, NULL, 0},
+ RULE_TRISTATE, offsetof(ConfigWinRule, isglobal), 0, 1, NULL, 0, true},
 
 /* ===== geometry ===== */
 {"tags", "tags", "geometry", "Tag",
  "Open the window on this tag, 1 to 9.",
- RULE_TAG, offsetof(ConfigWinRule, tags), 1, 9, NULL, 0},
+ RULE_TAG, offsetof(ConfigWinRule, tags), 1, 9, NULL, 0, true},
 {"monitor", "monitor", "geometry", "Monitor",
  "Open the window on this output. Takes a monitor spec: a name, make, model or "
  "serial.",
  RULE_STRING, offsetof(ConfigWinRule, monitor), RULE_NOCLAMP, RULE_NOCLAMP,
- NULL, 0},
+ NULL, 0, true},
 {"width", "width", "geometry", "Width",
  "Floating width. Below 1 it is a fraction of the screen; 1 and above it is "
  "pixels.",
- RULE_FLOAT, offsetof(ConfigWinRule, width), 0, 9999, NULL, 0},
+ RULE_FLOAT, offsetof(ConfigWinRule, width), 0, 9999, NULL, 0, true},
 {"height", "height", "geometry", "Height",
  "Floating height. Below 1 it is a fraction of the screen; 1 and above it is "
  "pixels.",
- RULE_FLOAT, offsetof(ConfigWinRule, height), 0, 9999, NULL, 0},
+ RULE_FLOAT, offsetof(ConfigWinRule, height), 0, 9999, NULL, 0, true},
 {"offsetx", "offset-x", "geometry", "X offset",
  "Horizontal offset from centre, as a percentage. 100 is the screen edge inside "
  "the outer gap.",
- RULE_INT, offsetof(ConfigWinRule, offsetx), -999, 999, NULL, 0},
+ RULE_INT, offsetof(ConfigWinRule, offsetx), -999, 999, NULL, 0, true},
 {"offsety", "offset-y", "geometry", "Y offset",
  "Vertical offset from centre, as a percentage. 100 is the screen edge inside "
  "the outer gap.",
- RULE_INT, offsetof(ConfigWinRule, offsety), -999, 999, NULL, 0},
+ RULE_INT, offsetof(ConfigWinRule, offsety), -999, 999, NULL, 0, true},
 {"no_force_center", "no-force-center", "geometry", "Do not centre",
  "Leave the window where it asked to be instead of centring it when it floats.",
  RULE_TRISTATE, offsetof(ConfigWinRule, no_force_center), 0, 1, NULL, 0},
@@ -371,15 +379,15 @@ static const RuleField rule_schema[] = {
 /* ===== special ===== */
 {"isnamedscratchpad", "named-scratchpad", "special", "Named scratchpad",
  "Send the window to a named scratchpad rather than leaving it on a tag.",
- RULE_TRISTATE, offsetof(ConfigWinRule, isnamedscratchpad), 0, 1, NULL, 0},
+ RULE_TRISTATE, offsetof(ConfigWinRule, isnamedscratchpad), 0, 1, NULL, 0, true},
 {"special_workspace", "special-workspace", "special", "Special workspace",
  "Put the window on this named special workspace when it opens.",
  RULE_STRING, offsetof(ConfigWinRule, special_workspace), RULE_NOCLAMP,
- RULE_NOCLAMP, NULL, 0},
+ RULE_NOCLAMP, NULL, 0, true},
 {"isunglobal", "unmanaged", "special", "Unmanaged",
  "Do not manage the window at all: no tiling, no focus, no tag. For desktop "
  "pets and camera overlays.",
- RULE_TRISTATE, offsetof(ConfigWinRule, isunglobal), 0, 1, NULL, 0},
+ RULE_TRISTATE, offsetof(ConfigWinRule, isunglobal), 0, 1, NULL, 0, true},
 {"globalkeybinding", "global-keybinding", "special", "Global keybinding",
  "A chord that raises and focuses this window from anywhere, written "
  "`Super-n`. Wayland clients only.",
@@ -475,6 +483,44 @@ static const char *rule_type_name(RuleType t) {
 
 static void *rule_field_ptr(const ConfigWinRule *r, const RuleField *f) {
 	return (void *)((const char *)r + f->offset);
+}
+
+/* A rule that says nothing: every tristate unset (-1), everything else zero,
+ * which is the unset value rule_format() reads for every other type. */
+static void rule_init(ConfigWinRule *r) {
+	memset(r, 0, sizeof(*r));
+	for (size_t i = 0; i < RULE_SCHEMA_COUNT; i++)
+		if (rule_schema[i].type == RULE_TRISTATE)
+			*(int32_t *)rule_field_ptr(r, &rule_schema[i]) = -1;
+}
+
+/* One field of one rule, from the string a user wrote. The inverse of
+ * rule_format(), and the windowrule parser's only reader of values: a key in
+ * the schema is a key the parser accepts. RULE_BIND is the caller's. */
+static void rule_parse(ConfigWinRule *r, const RuleField *f, const char *val) {
+	void *p = rule_field_ptr(r, f);
+	switch (f->type) {
+	case RULE_MATCH:
+	case RULE_STRING:
+	case RULE_ENUM:
+		free(*(char **)p);
+		*(char **)p = strdup(val);
+		break;
+	case RULE_TRISTATE:
+	case RULE_INT:
+		*(int32_t *)p = atoi(val);
+		break;
+	case RULE_FLOAT:
+		*(float *)p = atof(val);
+		break;
+	case RULE_TAG: {
+		int32_t n = atoi(val);
+		*(uint32_t *)p = n >= 1 && n <= 32 ? 1u << (n - 1) : 0;
+		break;
+	}
+	case RULE_BIND:
+		break;
+	}
 }
 
 /* One field of one rule, as the string a user would write.

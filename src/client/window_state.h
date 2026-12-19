@@ -167,4 +167,25 @@ static inline enum az_ws_layer az_ws_layer(struct az_window_state s,
 	return s.floating ? AZ_WS_LAYER_TOP : AZ_WS_LAYER_TILE;
 }
 
+/* The size mode a window opens in. A rule that says (0 or 1) wins; a rule
+ * that is silent (-1) defers to the app's own request and to the size the
+ * window already carries -- a swallowing window inherits its terminal's.
+ * `app_maximized` is the app's request only when it is not ignored.
+ * Fullscreen beats maximized. */
+static inline enum az_size_mode az_ws_opening_size(enum az_size_mode current,
+												   int rule_fullscreen,
+												   int rule_maximized,
+												   bool app_fullscreen,
+												   bool app_maximized) {
+	bool fullscreen = rule_fullscreen >= 0
+						  ? rule_fullscreen > 0
+						  : app_fullscreen || current == AZ_SIZE_FULLSCREEN;
+	if (fullscreen)
+		return AZ_SIZE_FULLSCREEN;
+	bool maximized = rule_maximized >= 0
+						 ? rule_maximized > 0
+						 : app_maximized || current == AZ_SIZE_MAXIMIZED;
+	return maximized ? AZ_SIZE_MAXIMIZED : AZ_SIZE_NORMAL;
+}
+
 #endif
