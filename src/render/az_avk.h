@@ -6243,6 +6243,11 @@ static bool az_avk_build_frame(Monitor *m, struct wlr_output_state *state,
 	 * it holds nothing, and the damage handed in describes the age of the
 	 * SCAN-OUT buffer, which rotates through several while this does not.
 	 */
+	/* A colour table that cannot be uploaded refuses the frame through the
+	 * common failed-frame cleanup below, like a failed acquire import: the
+	 * swapchain buffer is held, the scene snapshot taken and the damage ring
+	 * already rotated, and an early return here would leak all three. */
+	bool tables_ok = true;
 	if (path_b) {
 		struct avk_image *had = out->encode_work.image;
 		struct avk_image *inter = avk_encode_intermediate_get(&out->encode_work,
@@ -6264,15 +6269,12 @@ static bool az_avk_build_frame(Monitor *m, struct wlr_output_state *state,
 				m->icc_serial);
 			if (lut == NULL) {
 				/*
-				 * REFUSE THE FRAME rather than encode without the curve. C3 put
-				 * this output on LUT1D, which took the profile away from
-				 * SceneFX; encoding with the sRGB analytic instead would show
+				 * REFUSE THE FRAME rather than encode without the curve:
+				 * encoding with the sRGB analytic instead would show
 				 * uncharacterised colour on a calibrated display and look
-				 * entirely plausible. Falling back hands the frame -- and the
-				 * profile -- back to the renderer that still has it.
+				 * entirely plausible.
 				 */
-				avk.declined_frames++;
-				return false;
+				tables_ok = false;
 			}
 		}
 		/*
@@ -6290,8 +6292,7 @@ static bool az_avk_build_frame(Monitor *m, struct wlr_output_state *state,
 					out->slot->renderer.dev, &avk.importer.upload_ring,
 					&out->slot->renderer.retire, m->icc_clut->rgb,
 					m->icc_clut->dim, m->icc_serial) == NULL) {
-				avk.declined_frames++;
-				return false;
+				tables_ok = false;
 			}
 		}
 		out->slot->renderer.encode_params = az_avk_encode_params(m, lut,
@@ -6317,7 +6318,7 @@ static bool az_avk_build_frame(Monitor *m, struct wlr_output_state *state,
 	 * indistinguishable from the corruption this whole path exists to remove
 	 * -- so it is counted and named.
 	 */
-	bool acquire_ok = !avk.frame_acquire_failed;
+	bool acquire_ok = tables_ok && !avk.frame_acquire_failed;
 	for (uint32_t i = 0; i < avk.frame_acquire_count; i++) {
 		VkSemaphore sem = avk_sync_import_sync_file(&out->sync,
 			avk.frame_acquire_fds[i]);
