@@ -565,7 +565,7 @@ static cJSON *build_surface_intent_json(struct wlr_surface *s,
 			 * "nothing reached the screen", which is a different and wrong
 			 * claim; the absence of the key says "not measured here".
 			 */
-			uint64_t pres = in.mon->present_interval_ns;
+			uint64_t pres = in.mon->pres.present_interval_ns;
 			if (pres > 0) {
 				cJSON_AddNumberToObject(pc, "presented_hz",
 					1.0e9 / (double)pres);
@@ -621,7 +621,7 @@ static cJSON *build_surface_intent_json(struct wlr_surface *s,
 	}
 	cJSON_AddBoolToObject(rn, "direct_scanout",
 		ic != NULL && in.mon != NULL && sv == AZ_SCANOUT_ACCEPTED
-			&& in.mon->scanout_verdict == (int32_t)AZ_SCANOUT_ACCEPTED);
+			&& in.mon->pres.scanout_verdict == (int32_t)AZ_SCANOUT_ACCEPTED);
 	cJSON_AddStringToObject(rn, "scanout", az_scanout_verdict_name(sv));
 	cJSON_AddStringToObject(rn, "scanout_why", az_scanout_verdict_why(sv));
 
@@ -1383,8 +1383,7 @@ static void handle_command(int client_fd, const char *cmd_raw) {
 			 * distinction and its reason are stated.
 			 */
 			bool icc_present = om->icc_transform != NULL;
-			bool icc_applied = om->color_state.encode_tf == AZ_TF_LUT1D
-				|| om->color_state.encode_tf == AZ_TF_CLUT3D;
+			bool icc_applied = az_output_color_carries_icc(&om->color_state);
 			cJSON_AddBoolToObject(e, "icc", icc_present);
 			cJSON_AddBoolToObject(e, "icc_applied", icc_applied);
 			if (icc_present && !icc_applied) {
@@ -1411,48 +1410,48 @@ static void handle_command(int client_fd, const char *cmd_raw) {
 				om->color_state.peak_scene);
 			cJSON_AddNumberToObject(e, "dither_q", om->color_state.dither_q);
 			cJSON_AddStringToObject(e, "present_regime",
-				az_present_regime_name(om->presenter.regime));
+				az_present_regime_name(om->pres.presenter.regime));
 			cJSON_AddNumberToObject(e, "nominal_period_ns",
-				(double)om->presenter.nominal_period_ns);
+				(double)om->pres.presenter.nominal_period_ns);
 			cJSON_AddNumberToObject(e, "period_ns",
 				(double)az_presenter_period_ns(om));
 			/* Signed, and a mean over a count that may be 0 -- both reported,
 			 * because a mean with no samples is not a small error. */
 			cJSON_AddNumberToObject(e, "err_count",
-				(double)om->presenter.err_count);
+				(double)om->pres.presenter.err_count);
 			cJSON_AddNumberToObject(e, "err_mean_ns",
-				om->presenter.err_count > 0
-					? (double)(om->presenter.err_sum_ns
-						/ (int64_t)om->presenter.err_count) : 0);
-			cJSON_AddNumberToObject(e, "misses", (double)om->presenter.misses);
+				om->pres.presenter.err_count > 0
+					? (double)(om->pres.presenter.err_sum_ns
+						/ (int64_t)om->pres.presenter.err_count) : 0);
+			cJSON_AddNumberToObject(e, "misses", (double)om->pres.presenter.misses);
 			cJSON_AddNumberToObject(e, "prediction_exceeded",
-				(double)om->presenter.prediction_exceeded);
+				(double)om->pres.presenter.prediction_exceeded);
 			/* The reset histogram, by reason. Each reset is an output
 			 * reconfiguration; on DP that is a visible blank, so this is the
 			 * counter a "why did my screen flash" question resolves against. */
 			cJSON *rs = cJSON_CreateObject();
 			for (int32_t ri = 0; ri < (int32_t)AZ_PRESENT_RESET_COUNT; ri++) {
-				if (om->presenter.resets[ri] == 0) {
+				if (om->pres.presenter.resets[ri] == 0) {
 					continue;
 				}
 				cJSON_AddNumberToObject(rs,
 					az_present_reset_reason_name(
 						(enum az_present_reset_reason)ri),
-					(double)om->presenter.resets[ri]);
+					(double)om->pres.presenter.resets[ri]);
 			}
 			cJSON_AddItemToObject(e, "resets", rs);
-			cJSON_AddNumberToObject(e, "epoch", (double)om->presenter.epoch);
+			cJSON_AddNumberToObject(e, "epoch", (double)om->pres.presenter.epoch);
 			/* M13B: what this OUTPUT did last frame, and how often it has
 			 * skipped composition entirely. */
 			cJSON_AddStringToObject(e, "scanout_last",
 				az_scanout_verdict_name(
-					(enum az_scanout_verdict)om->scanout_verdict));
+					(enum az_scanout_verdict)om->pres.scanout_verdict));
 			cJSON_AddNumberToObject(e, "scanout_frames",
-				(double)om->scanout_frames);
+				(double)om->pres.scanout_frames);
 			cJSON_AddNumberToObject(e, "scanout_changes",
-				(double)om->scanout_changes);
+				(double)om->pres.scanout_changes);
 			cJSON_AddNumberToObject(e, "tear_unchanged",
-				(double)om->tear_unchanged);
+				(double)om->pres.tear_unchanged);
 			cJSON_AddNumberToObject(e, "hdr_state_commits",
 				(double)om->hdr_state_commits);
 			/* The debounce's own evidence: how many "turn VRR off" answers
@@ -1471,15 +1470,15 @@ static void handle_command(int client_fd, const char *cmd_raw) {
 			 * the one no test can predict: the state was tearable and the
 			 * previous flip simply had not finished, so the frame went out on
 			 * the vblank instead of being dropped. */
-			cJSON_AddNumberToObject(e, "tear_torn", (double)om->tear_torn);
+			cJSON_AddNumberToObject(e, "tear_torn", (double)om->pres.tear_torn);
 			cJSON_AddNumberToObject(e, "tear_test_refused",
-				(double)om->tear_test_refused);
+				(double)om->pres.tear_test_refused);
 			cJSON_AddNumberToObject(e, "tear_busy_synced",
-				(double)om->tear_busy_synced);
+				(double)om->pres.tear_busy_synced);
 			cJSON_AddNumberToObject(e, "tear_dropped",
-				(double)om->tear_dropped);
+				(double)om->pres.tear_dropped);
 			cJSON_AddNumberToObject(e, "tear_backoff",
-				(double)om->tear_backoff);
+				(double)om->pres.tear_backoff);
 			cJSON_AddItemToArray(outs, e);
 		}
 	} else if (strcmp(cmd, "get presentation") == 0) {
@@ -1518,8 +1517,8 @@ static void handle_command(int client_fd, const char *cmd_raw) {
 			/* Both, because "nothing reached the screen" and "everything was
 			 * thrown away" are different facts and one alone cannot tell them
 			 * apart. ADR-610 asserts the first is zero on a settled desktop. */
-			cJSON_AddNumberToObject(e, "presented", (double)pm->present_count);
-			cJSON_AddNumberToObject(e, "dropped", (double)pm->present_dropped);
+			cJSON_AddNumberToObject(e, "presented", (double)pm->pres.present_count);
+			cJSON_AddNumberToObject(e, "dropped", (double)pm->pres.present_dropped);
 			cJSON_AddItemToArray(arr, e);
 		}
 	} else if (strcmp(cmd, "get dmabuf-feedback") == 0) {

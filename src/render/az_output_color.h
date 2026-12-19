@@ -406,6 +406,13 @@ az_output_color_derive(const struct az_output_desc *o) {
 	return s;
 }
 
+/* Whether the encode pass carries the output's ICC profile: the one test of
+ * "is a profile applied", which a loaded profile is not (D3). */
+static inline bool az_output_color_carries_icc(
+		const struct az_output_color_state *s) {
+	return s->encode_tf == AZ_TF_LUT1D || s->encode_tf == AZ_TF_CLUT3D;
+}
+
 /*
  * ── MAY AVK DRIVE THIS OUTPUT? (M5.6) ─────────────────────────────────────
  *
@@ -415,15 +422,13 @@ az_output_color_derive(const struct az_output_desc *o) {
  *
  * and only the second may be lifted. They are different questions:
  *
- *   an ICC / 3D-LUT transform  a transform STILL HELD BY wlroots, i.e. one this
- *                              renderer is not applying itself. M6B/G2 and M6C
- *                              between them absorbed both profile forms, and
- *                              az_output_color_transform() withholds the
- *                              wlroots transform for exactly the outputs whose
- *                              state says AVK is carrying it -- so reaching
- *                              here with one still means the profile has
- *                              another owner, and two owners is two
- *                              transforms on one pixel.
+ *   an uncarried ICC profile   configured, not carried by the encode pass
+ *                              (az_output_color_carries_icc()), and not made
+ *                              inert by an image description. M6B/G2 and M6C
+ *                              between them absorbed both profile forms, so a
+ *                              profile reaching here has no owner, and showing
+ *                              it uncharacterised on a measured display is
+ *                              worse than refusing.
  *
  *   an image description       means the output is presenting HDR. AVK can now
  *                              drive that -- but ONLY through the C6 encode
@@ -442,14 +447,14 @@ az_output_color_derive(const struct az_output_desc *o) {
  * than something only a real HDR display can exercise.
  */
 static inline bool az_output_may_drive(const struct az_output_color_state *s,
-		bool has_image_description, bool has_color_transform,
+		bool has_image_description, bool icc_uncarried,
 		bool encode_pass_enabled) {
 	if (s == NULL) {
 		return false;
 	}
-	/* A profile with an owner that is not this renderer; or a state that has
+	/* A profile nothing is applying; or a state that has
 	 * already said AVK is not driving this output. */
-	if (has_color_transform || s->path == AZ_OUTPUT_PATH_REFUSE) {
+	if (icc_uncarried || s->path == AZ_OUTPUT_PATH_REFUSE) {
 		return false;
 	}
 	if (has_image_description) {
@@ -475,7 +480,7 @@ static inline bool az_output_may_drive(const struct az_output_color_state *s,
 	 * differ in what the encode pass samples and in nothing else that matters
 	 * here, so they are one branch rather than two that could drift apart.
 	 */
-	if (s->encode_tf == AZ_TF_LUT1D || s->encode_tf == AZ_TF_CLUT3D) {
+	if (az_output_color_carries_icc(s)) {
 		return s->path == AZ_OUTPUT_PATH_B_ENCODE && encode_pass_enabled;
 	}
 	/*

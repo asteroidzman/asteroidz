@@ -1,9 +1,6 @@
 #ifndef AZ_OUTPUT_H
 #define AZ_OUTPUT_H
 
-struct az_frame_options {
-	struct wlr_color_transform *color_transform;
-};
 
 /* Feedback is owned from sampling until the matching output presentation.
  * Surface lifetime is independent: wlroots owns the feedback resources. */
@@ -28,12 +25,12 @@ static void az_output_sample_surface(Monitor *m, struct wlr_surface *surface,
 	}
 	sample->feedback = feedback;
 	sample->zero_copy = zero_copy;
-	wl_list_insert(m->presentation_feedback.prev, &sample->link);
+	wl_list_insert(m->pres.presentation_feedback.prev, &sample->link);
 }
 
 static void az_output_feedback_discard(Monitor *m, bool all) {
 	struct az_output_feedback *sample, *tmp;
-	wl_list_for_each_safe(sample, tmp, &m->presentation_feedback, link) {
+	wl_list_for_each_safe(sample, tmp, &m->pres.presentation_feedback, link) {
 		if (!all && sample->committed)
 			continue;
 		wl_list_remove(&sample->link);
@@ -45,7 +42,7 @@ static void az_output_feedback_discard(Monitor *m, bool all) {
 static void az_output_feedback_present(Monitor *m,
 		const struct wlr_output_event_present *event) {
 	struct az_output_feedback *sample, *tmp;
-	wl_list_for_each_safe(sample, tmp, &m->presentation_feedback, link) {
+	wl_list_for_each_safe(sample, tmp, &m->pres.presentation_feedback, link) {
 		if (!sample->committed || sample->commit_seq != event->commit_seq)
 			continue;
 		if (event->presented) {
@@ -76,11 +73,11 @@ static void az_output_retry_frame(Monitor *m) {
 		int delay_ms = m->wlr_output->refresh > 0
 			? (int)ceil(1000000.0 / m->wlr_output->refresh) : 16;
 		/* A persistent allocation/import failure must not spin at refresh rate. */
-		unsigned shift = m->frame_build_failures > 5 ? 5
-			: m->frame_build_failures > 0 ? m->frame_build_failures - 1 : 0;
+		unsigned shift = m->pres.frame_build_failures > 5 ? 5
+			: m->pres.frame_build_failures > 0 ? m->pres.frame_build_failures - 1 : 0;
 		delay_ms = ASTEROIDZ_MIN(delay_ms << shift, 250);
-		m->frame_retry_pending = true;
-		m->render_late_pending = true;
+		m->pres.frame_retry_pending = true;
+		m->pres.render_late_pending = true;
 		wl_event_source_timer_update(m->render_timer, delay_ms > 0 ? delay_ms : 1);
 	} else {
 		wlr_output_schedule_frame(m->wlr_output);
@@ -94,11 +91,11 @@ static inline void az_output_commit_failed(Monitor *m) {
 }
 
 static inline bool az_output_build_frame(Monitor *m,
-		struct wlr_output_state *state, const struct az_frame_options *opts) {
+		struct wlr_output_state *state) {
 	/* A previous build may have been abandoned without a commit. */
 	az_output_feedback_discard(m, false);
-	if (!avk_device_lost() && az_avk_build_frame(m, state, opts->color_transform)) {
-		m->frame_build_failures = 0;
+	if (!avk_device_lost() && az_avk_build_frame(m, state)) {
+		m->pres.frame_build_failures = 0;
 		return true;
 	}
 	az_output_feedback_discard(m, false);
@@ -111,11 +108,11 @@ static inline bool az_output_build_frame(Monitor *m,
 		}
 		return false;
 	}
-	m->frame_build_failures++;
-	if (az_log_decade(m->frame_build_failures)) {
+	m->pres.frame_build_failures++;
+	if (az_log_decade(m->pres.frame_build_failures)) {
 		wlr_log(WLR_ERROR, "AVK could not build a frame for %s; retaining the "
 			"displayed buffer and retrying (%" PRIu64 " consecutive failures)",
-			m->wlr_output->name, m->frame_build_failures);
+			m->wlr_output->name, m->pres.frame_build_failures);
 	}
 	az_output_commit_failed(m);
 	return false;
@@ -127,7 +124,7 @@ static bool az_output_commit_frame(Monitor *m, struct wlr_output_state *state) {
 	wlr_scene_output_prepare_gamma(m->scene_output, state);
 	uint32_t seq = m->wlr_output->commit_seq + 1;
 	struct az_output_feedback *sample, *tmp;
-	wl_list_for_each(sample, &m->presentation_feedback, link) {
+	wl_list_for_each(sample, &m->pres.presentation_feedback, link) {
 		if (!sample->committed) {
 			sample->commit_seq = seq;
 			sample->committed = true;
@@ -143,7 +140,7 @@ static bool az_output_commit_frame(Monitor *m, struct wlr_output_state *state) {
 		target->release_point = landed ? state->signal_point : 0;
 	}
 	if (!landed) {
-		wl_list_for_each_safe(sample, tmp, &m->presentation_feedback, link) {
+		wl_list_for_each_safe(sample, tmp, &m->pres.presentation_feedback, link) {
 			if (sample->committed && sample->commit_seq == seq) {
 				wl_list_remove(&sample->link);
 				wlr_presentation_feedback_destroy(sample->feedback);
@@ -152,35 +149,6 @@ static bool az_output_commit_frame(Monitor *m, struct wlr_output_state *state) {
 		}
 	}
 	return landed;
-}
-
-/*
- * The colour transform for an ordinary frame on `m`.
- *
- * The expression was written out at each of the four call sites and had to
- * stay in step between them: an output that carries its own image description
- * is already colour-managed by the connector, so applying the ICC transform on
- * top would apply it twice.
- */
-/*
- * M6B/G2 adds the second half of the same rule. When C3 derived AZ_TF_LUT1D
- * the AVK encode pass is applying the profile itself, from the same file, so
- * handing wlroots the transform as well would apply it twice -- once as a
- * matrix and curve in the encode pass and once as a 3D LUT in SceneFX. Exactly
- * one owner, and the colour state names which.
- */
-static inline struct wlr_color_transform *az_output_color_transform(Monitor *m) {
-	if (m->wlr_output->image_description != NULL) {
-		return NULL;
-	}
-	/* M6C adds CLUT3D, where the double application would be even more literal:
-	 * the same 3D table, built from the same profile, sampled once in AVK's
-	 * encode pass and once in SceneFX's. */
-	if (m->color_state.encode_tf == AZ_TF_LUT1D
-			|| m->color_state.encode_tf == AZ_TF_CLUT3D) {
-		return NULL;
-	}
-	return m->icc_transform;
 }
 
 /*
@@ -213,9 +181,9 @@ struct az_present_result {
  * flip lands, whichever presentation made it. */
 static bool az_present_commit(Monitor *m, struct wlr_output_state *state) {
 	bool landed = az_output_commit_frame(m, state);
-	if (landed && !state->tearing_page_flip && m->tear_retry_synced) {
-		m->tear_busy_synced++;
-		m->tear_retry_synced = false;
+	if (landed && !state->tearing_page_flip && m->pres.tear_retry_synced) {
+		m->pres.tear_busy_synced++;
+		m->pres.tear_retry_synced = false;
 	}
 	return landed;
 }
@@ -228,11 +196,8 @@ static void az_present_capture(Monitor *m) {
 		m->wlr_output->name);
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
-	struct az_frame_options frame_options = {
-		.color_transform = az_output_color_transform(m),
-	};
 	struct wlr_buffer *captured = NULL;
-	if (az_output_build_frame(m, &state, &frame_options)) {
+	if (az_output_build_frame(m, &state)) {
 		if (state.buffer)
 			captured = wlr_buffer_lock(state.buffer);
 		if (!az_present_commit(m, &state)) {
@@ -291,13 +256,7 @@ static void az_present_color_change(Monitor *m) {
 	}
 	mon_state_apply_color(m, &state);
 	mon_derive_color_state(m, &state);
-	struct az_frame_options frame_options = {
-		/* The state being committed may not have reached
-		 * wlr_output->image_description yet, so `m->hdr` stands in for
-		 * that half; the rest of the ownership rule is the shared one. */
-		.color_transform = m->hdr ? NULL : az_output_color_transform(m),
-	};
-	if (az_output_build_frame(m, &state, &frame_options)) {
+	if (az_output_build_frame(m, &state)) {
 		if (!az_present_commit(m, &state)) {
 			wlr_log(WLR_ERROR,
 					"HDR pending-change commit failed on %s, retraining",
@@ -348,20 +307,20 @@ static void az_present_record_commit(Monitor *m, uint64_t commit_call_ns) {
 	 * compositor work. */
 	struct timespec ct;
 	clock_gettime(CLOCK_MONOTONIC, &ct);
-	m->m8_commit_ns =
+	m->pres.m8_commit_ns =
 		(uint64_t)ct.tv_sec * 1000000000ull + (uint64_t)ct.tv_nsec;
-	m->m8_commit_seq = m->wlr_output->commit_seq;
-	m->m8_armed = true;
+	m->pres.m8_commit_seq = m->wlr_output->commit_seq;
+	m->pres.m8_armed = true;
 	/* How long the event loop was not in poll(). See the counters'
 	 * comment in az_avk.h: cpu_frame_us covers AVK's record phase
 	 * only, so a commit that blocks is invisible to every number
 	 * this compositor reports -- while libinput complains that
 	 * input is 50ms late. */
 	{
-		uint64_t c_ns = m->m8_commit_ns > commit_call_ns
-			? m->m8_commit_ns - commit_call_ns : 0;
-		uint64_t h_ns = m->m8_commit_ns > m->m8_arm_ns
-			? m->m8_commit_ns - m->m8_arm_ns : 0;
+		uint64_t c_ns = m->pres.m8_commit_ns > commit_call_ns
+			? m->pres.m8_commit_ns - commit_call_ns : 0;
+		uint64_t h_ns = m->pres.m8_commit_ns > m->pres.m8_arm_ns
+			? m->pres.m8_commit_ns - m->pres.m8_arm_ns : 0;
 		avk.commit_samples++;
 		avk.commit_ns_sum += c_ns;
 		if (c_ns > avk.commit_ns_max)
@@ -410,7 +369,7 @@ static void az_present_record_commit(Monitor *m, uint64_t commit_call_ns) {
 		}
 	}
 	az_presenter_committed(m, m->wlr_output->commit_seq,
-		commit_call_ns, m->m8_commit_ns);
+		commit_call_ns, m->pres.m8_commit_ns);
 }
 
 /*
@@ -440,9 +399,9 @@ static void az_present_scene(Monitor *m, bool torn,
 		/* After rejection, build a NEW state on the next frame and request a
 		 * regular flip. Adaptive sync is unchanged. Never replay the failed
 		 * state. */
-		state.tearing_page_flip = !m->tear_retry_synced;
-		if (m->tear_retry_synced)
-			m->tear_backoff++;
+		state.tearing_page_flip = !m->pres.tear_retry_synced;
+		if (m->pres.tear_retry_synced)
+			m->pres.tear_backoff++;
 	} else {
 		out->needed = true;
 	}
@@ -481,11 +440,11 @@ static void az_present_scene(Monitor *m, bool torn,
 	/* TORN, 2 of 3: a torn scanout of a buffer already on the plane shows
 	 * nothing new; skip it rather than flip it again. */
 	Client *candidate = torn && scanned_out ? mon_hdr_scanout_candidate(m) : NULL;
-	if (candidate != NULL && !m->tear_retry_synced &&
+	if (candidate != NULL && !m->pres.tear_retry_synced &&
 			!m->scene_output->gamma_lut_changed &&
-			candidate->id == m->tear_last_client &&
-			candidate->commit_count == m->tear_last_commit) {
-		m->tear_unchanged++;
+			candidate->id == m->pres.tear_last_client &&
+			candidate->commit_count == m->pres.tear_last_commit) {
+		m->pres.tear_unchanged++;
 		wlr_output_state_finish(&state);
 		return;
 	}
@@ -494,10 +453,7 @@ static void az_present_scene(Monitor *m, bool torn,
 	if (scanned_out) {
 		az_output_sample_surface(m, release.surface, true);
 	} else {
-		struct az_frame_options opts = {
-			.color_transform = az_output_color_transform(m),
-		};
-		if (!az_output_build_frame(m, &state, &opts)) {
+		if (!az_output_build_frame(m, &state)) {
 			wlr_output_state_finish(&state);
 			return;
 		}
@@ -507,7 +463,7 @@ static void az_present_scene(Monitor *m, bool torn,
 		if (state.tearing_page_flip &&
 				!wlr_output_test_state(m->wlr_output, &state)) {
 			state.tearing_page_flip = false;
-			m->tear_test_refused++;
+			m->pres.tear_test_refused++;
 		}
 		/* The damage this frame actually committed, in output-buffer
 		 * pixels, before wlr_output_state_finish() frees the region.
@@ -545,12 +501,12 @@ static void az_present_scene(Monitor *m, bool torn,
 	bool landed = az_present_commit(m, &state);
 	if (!landed) {
 		if (torn) {
-			m->tear_dropped++;
-			m->tear_retry_synced = true;
-			if (az_log_decade(m->tear_dropped))
+			m->pres.tear_dropped++;
+			m->pres.tear_retry_synced = true;
+			if (az_log_decade(m->pres.tear_dropped))
 				wlr_log(WLR_ERROR, "tearing: commit rejected on %s; retrying "
 					"a fresh frame without tearing (%" PRIu64 " rejected)",
-					m->wlr_output->name, m->tear_dropped);
+					m->wlr_output->name, m->pres.tear_dropped);
 		} else if (scanned_out) {
 			wlr_log(WLR_ERROR, "scanout: commit failed on %s",
 				m->wlr_output->name);
@@ -561,15 +517,15 @@ static void az_present_scene(Monitor *m, bool torn,
 		az_output_commit_failed(m);
 	} else {
 		if (state.tearing_page_flip)
-			m->tear_torn++;
+			m->pres.tear_torn++;
 		if (scanned_out) {
 			/* Counted where it lands, not where it is attempted: a
 			 * scanout_frames that includes frames the display refused reads
 			 * as "the fast path is working" while the screen stutters. */
-			m->scanout_frames++;
+			m->pres.scanout_frames++;
 			if (candidate != NULL) {
-				m->tear_last_client = candidate->id;
-				m->tear_last_commit = candidate->commit_count;
+				m->pres.tear_last_client = candidate->id;
+				m->pres.tear_last_commit = candidate->commit_count;
 			}
 			/* Only when it landed: a release registered for a commit that
 			 * failed frees a buffer the display never took. */

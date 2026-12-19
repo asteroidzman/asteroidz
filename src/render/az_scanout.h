@@ -30,136 +30,15 @@
  * approximated. A faster wrong frame is still wrong.
  */
 
-#include <stdbool.h>
-#include <stdint.h>
-
-enum az_scanout_verdict {
-	AZ_SCANOUT_ACCEPTED = 0,
-	/* No single fullscreen client owns this output. */
-	AZ_SCANOUT_NO_CANDIDATE,
-	/* A fullscreen client exists on this output but is not on screen -- its tag
-	 * is not the visible one. Split from NO_CANDIDATE because the two look
-	 * identical in a dump and are not the same problem: this one is answered by
-	 * switching to the tag, and it misled the operator and me three times
-	 * before it had its own name. */
-	AZ_SCANOUT_NOT_VISIBLE,
-	/* The `no-scanout` window rule. Kept because it is the operator's
-	 * documented escape from a driver bug -- see the gamescope note below. */
-	AZ_SCANOUT_RULE_DISABLED,
-	AZ_SCANOUT_NO_BUFFER,
-	/* wl_shm cannot be scanned out: the display controller reads from the
-	 * GPU's own memory, and a shm buffer is a CPU mapping we upload from. */
-	AZ_SCANOUT_NOT_DMABUF,
-	/* The buffer does not cover the output exactly. Scaling it would be the
-	 * composition we are trying to skip. */
-	AZ_SCANOUT_GEOMETRY,
-	AZ_SCANOUT_TRANSFORM_MISMATCH,
-	/* Border, rounded corners, blur, shadow or opacity: the compositor owes
-	 * this surface pixels that are not in its buffer. */
-	AZ_SCANOUT_EFFECTS,
-	/* The output carries a measured display profile in the encode pass. The
-	 * scanout path has no encode pass to carry it. */
-	AZ_SCANOUT_OUTPUT_ICC,
-	/* The source's colour volume is not what the connector is presenting, so
-	 * the compositor must map between them. This is the HDR case: a PQ buffer
-	 * on an SDR output, or an SDR buffer on an HDR one. */
-	AZ_SCANOUT_TONE_MAP_REQUIRED,
-	/* A mode, enable or format change is in this commit. Legacy DRM will
-	 * explode if a modeset carries a client buffer. */
-	AZ_SCANOUT_MODESET_PENDING,
-	/* The backend tested the state and said no -- a modifier the display
-	 * controller cannot read, a plane constraint, a bandwidth limit. The one
-	 * verdict that requires KMS to answer. */
-	AZ_SCANOUT_KMS_REFUSED,
-	/* A capture is running and privacy-shield is set on this window. The
-	 * shield is COMPOSITED, and scanout does not composite. */
-	AZ_SCANOUT_PRIVACY_SHIELD,
-	/* THE FRAME PATH DID NOT ASK. Distinct from every refusal above, which are
-	 * answers; this one means no question was put. An output whose last frame
-	 * took a branch that never evaluates scanout must say so rather than
-	 * report whatever the last evaluating frame concluded -- a stale verdict
-	 * presented as current is how a diagnostic starts lying. */
-	AZ_SCANOUT_NOT_EVALUATED,
-	AZ_SCANOUT_VERDICT_COUNT,
-};
-
-static inline const char *az_scanout_verdict_name(enum az_scanout_verdict v) {
-	switch (v) {
-	case AZ_SCANOUT_ACCEPTED:            return "accepted";
-	case AZ_SCANOUT_NO_CANDIDATE:        return "no-candidate";
-	case AZ_SCANOUT_NOT_VISIBLE:         return "not-visible";
-	case AZ_SCANOUT_RULE_DISABLED:       return "rule-disabled";
-	case AZ_SCANOUT_NO_BUFFER:           return "no-buffer";
-	case AZ_SCANOUT_NOT_DMABUF:          return "not-dmabuf";
-	case AZ_SCANOUT_GEOMETRY:            return "geometry";
-	case AZ_SCANOUT_TRANSFORM_MISMATCH:  return "transform-mismatch";
-	case AZ_SCANOUT_EFFECTS:             return "effects-active";
-	case AZ_SCANOUT_OUTPUT_ICC:          return "output-icc";
-	case AZ_SCANOUT_TONE_MAP_REQUIRED:   return "tone-map-required";
-	case AZ_SCANOUT_MODESET_PENDING:     return "modeset-pending";
-	case AZ_SCANOUT_KMS_REFUSED:         return "kms-refused";
-	case AZ_SCANOUT_PRIVACY_SHIELD:      return "privacy-shield";
-	case AZ_SCANOUT_NOT_EVALUATED:       return "not-evaluated";
-	case AZ_SCANOUT_VERDICT_COUNT:       break;
-	}
-	return "?";
-}
-
-/* The sentence a user should read. Deliberately says what to DO where there is
- * something to do, because "transform-mismatch" is a label and not an answer. */
-static inline const char *az_scanout_verdict_why(enum az_scanout_verdict v) {
-	switch (v) {
-	case AZ_SCANOUT_ACCEPTED:
-		return "the client's buffer went straight to the display";
-	case AZ_SCANOUT_NO_CANDIDATE:
-		return "no single fullscreen window owns this output";
-	case AZ_SCANOUT_NOT_VISIBLE:
-		return "a fullscreen window is on this output but its tag is not the "
-		       "one being shown; switch to it and ask again";
-	case AZ_SCANOUT_RULE_DISABLED:
-		return "a no-scanout window rule forbids it for this client";
-	case AZ_SCANOUT_NO_BUFFER:
-		return "the client has not attached a buffer";
-	case AZ_SCANOUT_NOT_DMABUF:
-		return "the client committed shared memory, which a display "
-		       "controller cannot read";
-	case AZ_SCANOUT_GEOMETRY:
-		return "the buffer does not cover the output exactly, so it would "
-		       "have to be scaled";
-	case AZ_SCANOUT_TRANSFORM_MISMATCH:
-		return "the buffer's rotation does not match the output's";
-	case AZ_SCANOUT_EFFECTS:
-		return "the compositor owes this window pixels that are not in its "
-		       "buffer (border, corners, blur, shadow or opacity)";
-	case AZ_SCANOUT_OUTPUT_ICC:
-		return "this output's colour is carried by the encode pass, and "
-		       "scanout has no encode pass";
-	case AZ_SCANOUT_TONE_MAP_REQUIRED:
-		return "the source's colour volume differs from what the display is "
-		       "presenting, so the compositor must map between them";
-	case AZ_SCANOUT_MODESET_PENDING:
-		return "this commit changes the mode, and a modeset must not carry a "
-		       "client buffer";
-	case AZ_SCANOUT_KMS_REFUSED:
-		return "the display controller refused the buffer (modifier, plane "
-		       "or bandwidth)";
-	case AZ_SCANOUT_PRIVACY_SHIELD:
-		return "a capture is running and privacy-shield is set on this window; "
-		       "the shield is composited and scanout is not";
-	case AZ_SCANOUT_NOT_EVALUATED:
-		return "this frame took a path that does not consider scanout";
-	case AZ_SCANOUT_VERDICT_COUNT:
-		break;
-	}
-	return "?";
-}
+#include "az_scanout_verdict.h"
 
 /*
  * ── ELIGIBILITY, WITHOUT TOUCHING KMS ─────────────────────────────────────
  *
- * Everything decidable from compositor state. The one verdict this cannot
- * reach is KMS_REFUSED, which needs a test commit -- so the inspector can call
- * this on any surface at any time, for free, and get every answer but that one.
+ * Everything decidable from compositor state: the facts gathered here, the
+ * decision az_scanout_verdict_of()'s. The one verdict this cannot reach is
+ * KMS_REFUSED, which needs a test commit -- so the inspector can call this on
+ * any surface at any time, for free, and get every answer but that one.
  *
  * `out_c` receives the candidate when there is one, so a caller that goes on to
  * attempt the scanout does not resolve it twice.
@@ -172,160 +51,54 @@ static inline enum az_scanout_verdict az_scanout_eligible(Monitor *m,
 	if (m == NULL || m->wlr_output == NULL) {
 		return AZ_SCANOUT_NO_CANDIDATE;
 	}
-
-	/*
-	 * A mode/enable/format change first, because it is a property of the
-	 * COMMIT rather than of any client: a modeset carrying a client buffer is
-	 * how legacy DRM explodes, and asking about the client first would report
-	 * a client-shaped reason for an output-shaped refusal.
-	 */
-	if (state != NULL && (state->committed & (WLR_OUTPUT_STATE_MODE
-			| WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_RENDER_FORMAT))) {
-		return AZ_SCANOUT_MODESET_PENDING;
+	struct az_scanout_facts f = {
+		.modeset_pending = state != NULL && (state->committed
+			& (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ENABLED
+				| WLR_OUTPUT_STATE_RENDER_FORMAT)),
+	};
+	if (f.modeset_pending) {
+		return az_scanout_verdict_of(&f);
 	}
-
-	/*
-	 * THE SAME CANDIDATE THE HDR METADATA PATH USES. One definition of "what is
-	 * covering this output", so the window whose colour volume is forwarded to
-	 * the connector and the window whose buffer is scanned out cannot be two
-	 * different windows.
-	 */
 	Client *c = mon_hdr_scanout_candidate(m);
+	f.has_candidate = c != NULL;
 	if (c == NULL) {
-		/*
-		 * Distinguish "nothing is fullscreen here" from "something is, but it
-		 * is on a hidden tag". mon_hdr_scanout_candidate() requires VISIBLEON,
-		 * so both arrive here identically -- and the second is the common case
-		 * when someone leaves a game to type a query about the game.
-		 */
+		/* mon_hdr_scanout_candidate() requires VISIBLEON, so a fullscreen
+		 * window on a hidden tag arrives here like no window at all. */
 		Client *fc;
 		wl_list_for_each(fc, &clients, link) {
 			if (fc->isfullscreen && !fc->isminimized && !fc->iskilling
 					&& fc->mon == m) {
-				return AZ_SCANOUT_NOT_VISIBLE;
+				f.fullscreen_hidden = true;
+				break;
 			}
 		}
-		return AZ_SCANOUT_NO_CANDIDATE;
+		return az_scanout_verdict_of(&f);
 	}
 	if (out_c != NULL) {
 		*out_c = c;
 	}
-	if (c->noscanout) {
-		return AZ_SCANOUT_RULE_DISABLED;
-	}
-	/*
-	 * ── THE SHIELD IS COMPOSITED, AND SCANOUT DOES NOT COMPOSITE ──────────
-	 *
-	 * privacy_shield covers a window with an opaque scene rect while a
-	 * capture is running. That rect is drawn by the composition pass -- so
-	 * scanning the client's own buffer out instead would put the very content
-	 * the shield exists to hide onto the display, and into the capture reading
-	 * that display.
-	 *
-	 * This is not a theoretical hole: nothing else in the eligibility test
-	 * looks at the scene graph, so a shield node is invisible to every other
-	 * check here. It is caught by name or not at all.
-	 *
-	 * Scoped to the CANDIDATE. A shielded window somewhere behind a fullscreen
-	 * one is already invisible, and refusing scanout for it would trade the
-	 * feature away for a leak that cannot happen.
-	 */
-	if (active_capture_count > 0 && c->privacy_shield) {
-		return AZ_SCANOUT_PRIVACY_SHIELD;
-	}
-
-	/*
-	 * ── EFFECTS, AND WHY THIS IS SHORTER THAN IT LOOKS ────────────────────
-	 *
-	 * Anything the compositor would draw that is not in the client's buffer
-	 * makes the buffer the wrong picture. But a scanout candidate is fullscreen
-	 * BY DEFINITION -- mon_hdr_scanout_candidate() requires it -- and being
-	 * fullscreen already turns off all three decorations:
-	 *
-	 *   border   setfullscreen() sets c->bw = 0 directly
-	 *   corners  client.h:416 clears the corner location when c->isfullscreen
-	 *   shadow   client_draw_shadow()'s `active` is gated on !c->isfullscreen
-	 *
-	 * So testing the per-window OVERRIDE flags here -- isnoradius, isnoshadow --
-	 * would be testing the wrong thing twice over: they say whether a rule
-	 * disabled an effect, not whether the effect is drawn, and with no rule set
-	 * they read as "effect enabled" and refuse every candidate forever. The
-	 * first version of this did exactly that, and refused a window on a config
-	 * with borders, shadows and blur all globally off.
-	 *
-	 * `bw` is still checked, because it is cheap and because a border on a
-	 * fullscreen window would mean an invariant broke somewhere else.
-	 */
-	if (c->bw > 0) {
-		return AZ_SCANOUT_EFFECTS;
-	}
-	/*
-	 * OPACITY IS THE ONE THAT SURVIVES FULLSCREEN. A translucent fullscreen
-	 * window is composited against what is behind it, and its own buffer is not
-	 * that composite.
-	 */
-	float opacity = c == focustop(m) ? c->focused_opacity : c->unfocused_opacity;
-	if (opacity > 0.0f && opacity < 1.0f) {
-		return AZ_SCANOUT_EFFECTS;
-	}
+	f.rule_disabled = c->noscanout;
+	f.privacy_shield = active_capture_count > 0 && c->privacy_shield;
+	f.border = c->bw > 0;
+	f.opacity = c == focustop(m) ? c->focused_opacity : c->unfocused_opacity;
 
 	struct wlr_surface *surface = client_surface(c);
-	if (surface == NULL) {
-		return AZ_SCANOUT_NO_BUFFER;
-	}
-	struct wlr_buffer *buf = az_surface_buffer(surface);
-	if (buf == NULL) {
-		return AZ_SCANOUT_NO_BUFFER;
-	}
+	struct wlr_buffer *buf = surface != NULL ? az_surface_buffer(surface) : NULL;
+	f.has_buffer = buf != NULL;
 	struct wlr_dmabuf_attributes dmabuf;
-	if (!wlr_buffer_get_dmabuf(buf, &dmabuf)) {
-		return AZ_SCANOUT_NOT_DMABUF;
+	f.dmabuf = buf != NULL && wlr_buffer_get_dmabuf(buf, &dmabuf);
+	if (f.dmabuf) {
+		f.transform_matches =
+			surface->current.transform == m->wlr_output->transform;
+		int ow = 0, oh = 0;
+		wlr_output_transformed_resolution(m->wlr_output, &ow, &oh);
+		f.size_matches = buf->width == ow && buf->height == oh;
+		f.output_icc = az_output_color_carries_icc(&m->color_state);
+		const struct az_lum_source_desc sd = az_source_desc_of_surface(surface);
+		f.source_hdr = sd.tagged && az_lum_tf_is_hdr(sd.tf);
+		f.output_hdr = m->hdr > 0;
 	}
-
-	/* The buffer must be the output's own pixels, one for one. */
-	if (surface->current.transform != m->wlr_output->transform) {
-		return AZ_SCANOUT_TRANSFORM_MISMATCH;
-	}
-	int ow = 0, oh = 0;
-	wlr_output_transformed_resolution(m->wlr_output, &ow, &oh);
-	if (buf->width != ow || buf->height != oh) {
-		return AZ_SCANOUT_GEOMETRY;
-	}
-
-	/*
-	 * COLOUR. The encode pass is what applies this output's profile and this
-	 * output's transfer function; scanout has no encode pass, so anything the
-	 * encode pass was carrying is a refusal.
-	 */
-	/*
-	 * ── A LOADED PROFILE IS NOT AN APPLIED PROFILE ────────────────────────
-	 *
-	 * This tested `m->icc_transform != NULL` and was wrong for the operator's
-	 * own display. DP-1 carries an ICC profile AND runs HDR, and M6B/D3 makes
-	 * the profile INERT there -- the connector presents its own image
-	 * description, so stacking an SDR characterisation on top would be two
-	 * transforms on one pixel. Its encode_tf is PQ, not LUT1D.
-	 *
-	 * So the question is not "is a profile loaded" but "is the encode pass
-	 * carrying one", because the encode pass is the thing scanout skips. Same
-	 * predicate the inspector prints as `icc_applied`.
-	 */
-	if (m->color_state.encode_tf == AZ_TF_LUT1D
-			|| m->color_state.encode_tf == AZ_TF_CLUT3D) {
-		return AZ_SCANOUT_OUTPUT_ICC;
-	}
-	/*
-	 * The source's declared colour must equal what the connector presents.
-	 * az_source_desc_from_wlr() is the same translation the renderer uses, so
-	 * "PQ" here means exactly what it means in the draw path.
-	 */
-	const struct az_lum_source_desc sd = az_source_desc_of_surface(surface);
-	const bool src_hdr = sd.tagged && az_lum_tf_is_hdr(sd.tf);
-	if (src_hdr != (m->hdr > 0)) {
-		return AZ_SCANOUT_TONE_MAP_REQUIRED;
-	}
-
-	return AZ_SCANOUT_ACCEPTED;
+	return az_scanout_verdict_of(&f);
 }
 
 /*
@@ -342,19 +115,19 @@ static inline enum az_scanout_verdict az_scanout_eligible(Monitor *m,
  */
 static inline void az_scanout_record_verdict(Monitor *m,
 		enum az_scanout_verdict sv) {
-	m->scanout_verdict = (int32_t)sv;
-	if ((int32_t)sv == m->scanout_last_eval) {
+	m->pres.scanout_verdict = (int32_t)sv;
+	if ((int32_t)sv == m->pres.scanout_last_eval) {
 		return;
 	}
-	m->scanout_changes++;
-	if (az_log_decade(m->scanout_changes)) {
+	m->pres.scanout_changes++;
+	if (az_log_decade(m->pres.scanout_changes)) {
 		wlr_log(WLR_DEBUG, "scanout: %s %s -> %s (%" PRIu64 " changes)",
 			m->wlr_output->name,
 			az_scanout_verdict_name(
-				(enum az_scanout_verdict)m->scanout_last_eval),
-			az_scanout_verdict_name(sv), m->scanout_changes);
+				(enum az_scanout_verdict)m->pres.scanout_last_eval),
+			az_scanout_verdict_name(sv), m->pres.scanout_changes);
 	}
-	m->scanout_last_eval = (int32_t)sv;
+	m->pres.scanout_last_eval = (int32_t)sv;
 }
 
 /*

@@ -30,7 +30,7 @@ static void az_presenter_reset(Monitor *m, enum az_present_reset_reason why) {
 	if (m == NULL) {
 		return;
 	}
-	struct az_presenter *p = &m->presenter;
+	struct az_presenter *p = &m->pres.presenter;
 
 	/* Carried across, because they describe the RUN and not the epoch: an
 	 * operator asking "how often does this output reset its timing" must not
@@ -126,7 +126,7 @@ static uint64_t az_presenter_period_ns(const Monitor *m) {
 	if (m == NULL) {
 		return 0;
 	}
-	const struct az_presenter *p = &m->presenter;
+	const struct az_presenter *p = &m->pres.presenter;
 	/*
 	 * Observed once there is enough of it to be a measurement rather than a
 	 * sample; nominal otherwise. Both are kept because disagreeing is
@@ -145,7 +145,7 @@ static uint64_t az_presenter_arm(Monitor *m, uint64_t now_ns) {
 	if (m == NULL) {
 		return now_ns;
 	}
-	struct az_presenter *p = &m->presenter;
+	struct az_presenter *p = &m->pres.presenter;
 	uint64_t period = az_presenter_period_ns(m);
 	uint64_t target;
 
@@ -207,7 +207,7 @@ static void az_presenter_committed(Monitor *m, uint32_t commit_seq,
 	if (m == NULL) {
 		return;
 	}
-	struct az_presenter *p = &m->presenter;
+	struct az_presenter *p = &m->pres.presenter;
 	if (p->armed_target_ns == 0) {
 		/* A commit with no armed frame is not this milestone's frame -- a
 		 * modeset, a cursor-only update. It has no target and must not consume
@@ -239,7 +239,7 @@ static void az_presenter_present(Monitor *m,
 	if (m == NULL || ev == NULL) {
 		return;
 	}
-	struct az_presenter *p = &m->presenter;
+	struct az_presenter *p = &m->pres.presenter;
 
 	/*
 	 * GATE 1: a flip from BEFORE this epoch. Closed by construction rather
@@ -424,7 +424,7 @@ static void az_presenter_present(Monitor *m,
  * milestone removes, in the one place nobody would think to look.
  */
 static uint64_t az_presenter_sample_ns(const Monitor *m) {
-	return m != NULL ? m->presenter.armed_target_ns : 0;
+	return m != NULL ? m->pres.presenter.armed_target_ns : 0;
 }
 
 #endif /* AZ_PRESENTER_IMPL_H */

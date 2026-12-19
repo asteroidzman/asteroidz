@@ -4986,8 +4986,7 @@ static void az_avk_walk_node(struct az_avk_walk *walk,
  * months. There is no third answer -- see az_output_build_frame().
  */
 static bool az_avk_output_supported(Monitor *m,
-		const struct wlr_output_state *pending,
-		struct wlr_color_transform *color_transform, const char **why) {
+		const struct wlr_output_state *pending, const char **why) {
 	struct wlr_output *output = m->wlr_output;
 
 	/*
@@ -5047,12 +5046,20 @@ static bool az_avk_output_supported(Monitor *m,
 	 * output outright, and worse on exactly the content the user enabled HDR
 	 * for.
 	 */
+	/*
+	 * A profile with no owner: configured, not carried by the encode pass, and
+	 * not made inert by an image description pending or committed (D3).
+	 * Decided here, from the frame's own state, rather than by each caller.
+	 */
+	const bool icc_uncarried = m->icc_transform != NULL
+		&& !has_image_description
+		&& !az_output_color_carries_icc(&m->color_state);
 	if (!az_output_may_drive(&m->color_state,
-			has_image_description, color_transform != NULL,
+			has_image_description, icc_uncarried,
 			az_avk_encode_pass_enabled(NULL))) {
 		if (!avk.warned_color_transform) {
 			avk.warned_color_transform = true;
-			if (color_transform != NULL
+			if (icc_uncarried
 					|| m->color_state.path == AZ_OUTPUT_PATH_REFUSE) {
 				/*
 				 * M6C. Both profile forms are carried now -- matrix-shaper as a
@@ -5074,7 +5081,7 @@ static bool az_avk_output_supported(Monitor *m,
 					output->name);
 			}
 		}
-		*why = (color_transform != NULL
+		*why = (icc_uncarried
 				|| m->color_state.path == AZ_OUTPUT_PATH_REFUSE)
 			? "a colour transform this renderer cannot express as a matrix and "
 			  "a curve (a cLUT ICC profile)"
@@ -6280,15 +6287,14 @@ static bool az_avk_frame_release(struct az_avk_frame *f, uint64_t timeline) {
 	return true;
 }
 
-static bool az_avk_build_frame(Monitor *m, struct wlr_output_state *state,
-		struct wlr_color_transform *color_transform) {
+static bool az_avk_build_frame(Monitor *m, struct wlr_output_state *state) {
 	if (!avk.active || m->scene_output == NULL) {
 		return false;
 	}
 	const char *refused_why = NULL;
-	if (!az_avk_output_supported(m, state, color_transform, &refused_why)) {
+	if (!az_avk_output_supported(m, state, &refused_why)) {
 		avk.declined_frames++;
-		if (m->frame_build_failures == 0)
+		if (m->pres.frame_build_failures == 0)
 			wlr_log(WLR_ERROR, "AVK refused %s: %s", m->wlr_output->name,
 				refused_why != NULL ? refused_why : "unknown");
 		return false;

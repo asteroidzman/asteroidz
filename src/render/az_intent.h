@@ -148,14 +148,14 @@ static inline void az_surface_intent_resolve(struct wlr_surface *surface,
 		if (m->color_state.ref_nits > 0.0f) {
 			ref = m->color_state.ref_nits;
 		}
-		out->regime = m->presenter.regime;
-		out->nominal_period_ns = m->presenter.nominal_period_ns;
+		out->regime = m->pres.presenter.regime;
+		out->nominal_period_ns = m->pres.presenter.nominal_period_ns;
 		out->period_ns = az_presenter_period_ns(m);
-		out->err_count = m->presenter.err_count;
-		out->err_mean_ns = m->presenter.err_count > 0
-			? m->presenter.err_sum_ns / (int64_t)m->presenter.err_count : 0;
-		out->misses = m->presenter.misses;
-		out->prediction_exceeded = m->presenter.prediction_exceeded;
+		out->err_count = m->pres.presenter.err_count;
+		out->err_mean_ns = m->pres.presenter.err_count > 0
+			? m->pres.presenter.err_sum_ns / (int64_t)m->pres.presenter.err_count : 0;
+		out->misses = m->pres.presenter.misses;
+		out->prediction_exceeded = m->pres.presenter.prediction_exceeded;
 	}
 
 	/*

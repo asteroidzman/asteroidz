@@ -953,34 +953,16 @@ typedef struct {
  * it needs Monitor. A monitor only ever holds a pointer to it. */
 struct az_avk_output;
 
-struct Monitor {
-	struct wl_list link;
-	struct wlr_output *wlr_output;
-	struct wlr_scene_output *scene_output;
-	/* Per-frame output state owned by the tearing-control path
-	 * (ext-protocol/tearing.h), which inits it, commits it and re-inits it
-	 * each frame. Nothing else may stage state here expecting it to survive:
-	 * requestmonstate used to, and apply_tear_state's wlr_output_state_init
-	 * silently threw the staged resize away every frame. */
-	struct wlr_output_state pending;
-	struct wl_listener frame;
-	/* AZ_PACE=1 only (see common/pace.h) -- not wired otherwise. */
-	struct wl_listener pace_present;
-	uint64_t pace_last_present_ns;
-	/*
-	 * M6A.1. PRESENTATION FEEDBACK, IN PRODUCTION.
-	 *
-	 * Wired unconditionally, unlike pace_present above. M6A's whole subject is
-	 * the loop "predict a presentation time, present, correct from what
-	 * actually happened", and until now the compositor discarded the only
-	 * signal that closes it -- while wlr_presentation_create() handed the same
-	 * feedback to every CLIENT.
-	 *
-	 * Nothing here predicts anything yet. These are the raw observed facts, so
-	 * that the model built on top of them can be checked against something
-	 * that was measured rather than assumed.
-	 */
-	struct wl_listener present;
+/*
+ * ── OUTPUT PRESENTATION ───────────────────────────────────────────────────
+ *
+ * Everything about how frames reach one output: the presenter, the feedback
+ * owed to clients, and the counters that say what happened to each frame --
+ * scanout or composited, torn or synced, on time or late. A value type
+ * embedded in Monitor, like the presenter inside it (ADR-602), so it lives and
+ * dies with the output and nothing can hold it across a hotplug.
+ */
+struct az_output_presentation {
 	/* M6A/ADR-602. The per-output timing owner. Embedded by value, never
 	 * pointed to: a pointer member invites exactly the stale-across-hotplug
 	 * class this milestone exists to make impossible. */
@@ -1153,18 +1135,12 @@ struct Monitor {
 		PRESENT_CLOCK_REALTIME,
 		PRESENT_CLOCK_NEITHER,
 	} present_clock;
-	struct wl_listener destroy;
-	struct wl_listener request_state;
-	struct wl_listener destroy_lock_surface;
-	struct wlr_session_lock_surface_v1 *lock_surface;
-	struct wl_event_source *skip_frame_timeout;
 	/* render-late scheduling (config.render_late): defer the render from the
 	 * frame event toward the next vblank to cut input latency. Adaptive: defer
 	 * render_late_frac of the interval, back off on a detected vblank miss
 	 * (frame events spaced ~2 intervals apart), reclaim slowly when on time.
 	 * render_dur_ms is a decaying max of recent render+commit cost (a floor on
 	 * how early we must start). */
-	struct wl_event_source *render_timer;
 	double render_dur_ms;
 	double render_late_frac;    /* fraction of the interval to defer (adaptive) */
 	uint64_t render_late_last_ns; /* timestamp of the previous frame event */
@@ -1172,6 +1148,46 @@ struct Monitor {
 	bool frame_retry_pending;
 	bool render_late_pending;   /* a deferred render is armed (ignore new frames) */
 	int32_t render_late_good;   /* consecutive on-time deferred frames */
+};
+
+struct Monitor {
+	struct wl_list link;
+	struct wlr_output *wlr_output;
+	struct wlr_scene_output *scene_output;
+	/* Per-frame output state owned by the tearing-control path
+	 * (ext-protocol/tearing.h), which inits it, commits it and re-inits it
+	 * each frame. Nothing else may stage state here expecting it to survive:
+	 * requestmonstate used to, and apply_tear_state's wlr_output_state_init
+	 * silently threw the staged resize away every frame. */
+	struct wlr_output_state pending;
+	struct wl_listener frame;
+	/* AZ_PACE=1 only (see common/pace.h) -- not wired otherwise. */
+	struct wl_listener pace_present;
+	uint64_t pace_last_present_ns;
+	/*
+	 * M6A.1. PRESENTATION FEEDBACK, IN PRODUCTION.
+	 *
+	 * Wired unconditionally, unlike pace_present above. M6A's whole subject is
+	 * the loop "predict a presentation time, present, correct from what
+	 * actually happened", and until now the compositor discarded the only
+	 * signal that closes it -- while wlr_presentation_create() handed the same
+	 * feedback to every CLIENT.
+	 *
+	 * Nothing here predicts anything yet. These are the raw observed facts, so
+	 * that the model built on top of them can be checked against something
+	 * that was measured rather than assumed.
+	 */
+	struct wl_listener present;
+	/* Presentation state: timing, counters, scanout verdicts, tearing and
+	 * render-late. See struct az_output_presentation. */
+	struct az_output_presentation pres;
+	struct wl_listener destroy;
+	struct wl_listener request_state;
+	struct wl_listener destroy_lock_surface;
+	struct wlr_session_lock_surface_v1 *lock_surface;
+	struct wl_event_source *skip_frame_timeout;
+	/* Fires the deferred render; see az_output_presentation.render_late_frac. */
+	struct wl_event_source *render_timer;
 	struct wlr_box m;		  /* monitor area, layout-relative */
 	struct wlr_box w;		  /* window area, layout-relative */
 	uint32_t cascade_idx;	  /* float layout: next cascade placement slot */
@@ -2616,7 +2632,7 @@ static uint64_t az_sample_total;
 
 static inline uint64_t az_frame_sample_ns(Monitor *m) {
 	az_sample_total++;
-	return m != NULL ? m->m8_arm_ns : 0;
+	return m != NULL ? m->pres.m8_arm_ns : 0;
 }
 /* M12: the one luminance-rule precedence, between client.h (it reads a rule
  * off Client) and the renderer that applies it. */
@@ -2670,7 +2686,7 @@ static int32_t set_t_pipe(const Arg *arg) {
 	uint64_t us = arg != NULL && arg->i > 0 ? (uint64_t)arg->i : 0;
 	Monitor *m;
 	wl_list_for_each(m, &mons, link) {
-		m->presenter.t_pipe_ns = us * 1000ull;
+		m->pres.presenter.t_pipe_ns = us * 1000ull;
 	}
 	wlr_log(WLR_INFO, "M6A: t_pipe set to %llu us on every output",
 		(unsigned long long)us);
@@ -2680,27 +2696,27 @@ static int32_t reset_presentation(const Arg *arg) {
 	(void)arg;
 	Monitor *m;
 	wl_list_for_each(m, &mons, link) {
-		m->present_count = m->present_dropped = m->present_no_stamp = 0;
-		m->present_interval_ns = 0;
-		m->present_interval_rejected = 0;
-		m->present_cadence_1x = m->present_cadence_2x = m->present_cadence_3x
+		m->pres.present_count = m->pres.present_dropped = m->pres.present_no_stamp = 0;
+		m->pres.present_interval_ns = 0;
+		m->pres.present_interval_rejected = 0;
+		m->pres.present_cadence_1x = m->pres.present_cadence_2x = m->pres.present_cadence_3x
 			= 0;
-		m->present_last_ns = 0;
-		m->present_last_seq = 0;
-		m->m8_samples = m->m8_unmatched = 0;
-		m->m8_arm_sum_ns = m->m8_arm_min_ns = m->m8_arm_max_ns = 0;
-		m->m8_commit_sum_ns = m->m8_commit_min_ns = m->m8_commit_max_ns = 0;
-		m->m8_armed = false;
-		memset(m->m8_hist, 0, sizeof(m->m8_hist));
+		m->pres.present_last_ns = 0;
+		m->pres.present_last_seq = 0;
+		m->pres.m8_samples = m->pres.m8_unmatched = 0;
+		m->pres.m8_arm_sum_ns = m->pres.m8_arm_min_ns = m->pres.m8_arm_max_ns = 0;
+		m->pres.m8_commit_sum_ns = m->pres.m8_commit_min_ns = m->pres.m8_commit_max_ns = 0;
+		m->pres.m8_armed = false;
+		memset(m->pres.m8_hist, 0, sizeof(m->pres.m8_hist));
 		/* The presenter's own series too, so a regime measurement covers both
 		 * views. Not a full epoch reset: the mode has not changed, so the
 		 * phase and the proven clock domain stay valid. */
-		m->presenter.err_count = 0;
-		m->presenter.err_sum_ns = 0;
-		m->presenter.err_abs_sum_ns = 0;
-		m->presenter.err_min_ns = m->presenter.err_max_ns = 0;
-		m->presenter.obs_when_sum_ns = 0;
-		m->presenter.obs_seq_sum = 0;
+		m->pres.presenter.err_count = 0;
+		m->pres.presenter.err_sum_ns = 0;
+		m->pres.presenter.err_abs_sum_ns = 0;
+		m->pres.presenter.err_min_ns = m->pres.presenter.err_max_ns = 0;
+		m->pres.presenter.obs_when_sum_ns = 0;
+		m->pres.presenter.obs_seq_sum = 0;
 	}
 	wlr_log(WLR_INFO, "M6A: presentation counters reset");
 	return 0;
@@ -7146,18 +7162,18 @@ void createmon(struct wl_listener *listener, void *data) {
 
 	struct wl_event_loop *loop = wl_display_get_event_loop(dpy);
 	m = wlr_output->data = ecalloc(1, sizeof(*m));
-	wl_list_init(&m->presentation_feedback);
+	wl_list_init(&m->pres.presentation_feedback);
 
 	m->iscleanuping = false;
 	m->skip_frame_timeout =
 		wl_event_loop_add_timer(loop, monitor_skip_frame_timeout_callback, m);
 	m->render_timer = wl_event_loop_add_timer(loop, render_timer_cb, m);
-	m->render_dur_ms = 0.0;
-	m->render_late_frac = 0.30; /* start conservative; adapts up when stable */
-	m->render_late_last_ns = 0;
-	m->render_late_deferred = false;
-	m->render_late_pending = false;
-	m->render_late_good = 0;
+	m->pres.render_dur_ms = 0.0;
+	m->pres.render_late_frac = 0.30; /* start conservative; adapts up when stable */
+	m->pres.render_late_last_ns = 0;
+	m->pres.render_late_deferred = false;
+	m->pres.render_late_pending = false;
+	m->pres.render_late_good = 0;
 	m->retrain_timer = wl_event_loop_add_timer(loop, monitor_retrain_step, m);
 	m->skiping_frame = false;
 	m->resizing_count_pending = 0;
@@ -7167,7 +7183,7 @@ void createmon(struct wl_listener *listener, void *data) {
 	m->wlr_output = wlr_output;
 	/* ACCEPTED is 0, so a zeroed Monitor would claim it had already accepted
 	 * and swallow the first real transition. */
-	m->scanout_last_eval = (int32_t)AZ_SCANOUT_NOT_EVALUATED;
+	m->pres.scanout_last_eval = (int32_t)AZ_SCANOUT_NOT_EVALUATED;
 	m->wlr_output->data = m;
 
 	wl_list_init(&m->dwl_ipc_outputs);
@@ -10017,12 +10033,12 @@ static void render_monitor(Monitor *m) {
 	 * FROM -- a VRR predictor asks "if I start now, when does it light up?",
 	 * and the answer has to include this frame's own render, not just the
 	 * commit that follows it. */
-	m->m8_arm_ns = (uint64_t)render_t0.tv_sec * 1000000000ull
+	m->pres.m8_arm_ns = (uint64_t)render_t0.tv_sec * 1000000000ull
 		+ (uint64_t)render_t0.tv_nsec;
 	/* ADR-605: state this pass's target presentation time, once, here. Every
 	 * animated object must sample against THIS instant rather than reading
 	 * its own clock (audit G3). */
-	az_presenter_arm(m, m->m8_arm_ns);
+	az_presenter_arm(m, m->pres.m8_arm_ns);
 
 	if (session && !session->active) {
 		return;
@@ -10042,7 +10058,7 @@ static void render_monitor(Monitor *m) {
 	 * folded HDR state change -- leave it, so the dump says "not-evaluated"
 	 * instead of repeating whatever the last evaluating frame decided.
 	 */
-	m->scanout_verdict = (int32_t)AZ_SCANOUT_NOT_EVALUATED;
+	m->pres.scanout_verdict = (int32_t)AZ_SCANOUT_NOT_EVALUATED;
 
 	/* Everything from here to the commit is asteroidz's own per-frame work --
 	 * layer/client animation ticks, fadeouts, cursor zoom, overview chrome.
@@ -10199,8 +10215,8 @@ skip:
 					(render_t1.tv_nsec - render_t0.tv_nsec) / 1.0e6;
 	/* decaying max: track the recent worst case (a deadline wants the peak, not
 	 * the average -- an EMA hides spikes that then miss the vblank) */
-	m->render_dur_ms = dur_ms > m->render_dur_ms ? dur_ms
-												 : m->render_dur_ms * 0.95;
+	m->pres.render_dur_ms = dur_ms > m->pres.render_dur_ms ? dur_ms
+												 : m->pres.render_dur_ms * 0.95;
 
 	/* The raw per-frame cost, not the decaying max the scheduler runs on. The
 	 * estimator deliberately throws the distribution away to keep the peak;
@@ -10270,11 +10286,11 @@ static void presentmon(struct wl_listener *listener, void *data) {
 	/* A dropped update still fires this signal. Folding one into the interval
 	 * series would invent a refresh that never happened. */
 	if (!ev->presented) {
-		m->present_dropped++;
+		m->pres.present_dropped++;
 		return;
 	}
 	if (!ev->when.tv_sec && !ev->when.tv_nsec) {
-		m->present_no_stamp++;
+		m->pres.present_no_stamp++;
 		return;
 	}
 
@@ -10299,7 +10315,7 @@ static void presentmon(struct wl_listener *listener, void *data) {
 	 * monotonic, and handing it a foreign-clock instant would make the two
 	 * incomparable without either of them looking wrong.
 	 */
-	if (m->avk != NULL && m->presenter.clock == AZ_PRESENT_CLOCK_MONOTONIC) {
+	if (m->avk != NULL && m->pres.presenter.clock == AZ_PRESENT_CLOCK_MONOTONIC) {
 		az_avk_record_note_present(m->avk, when_ns);
 	}
 
@@ -10313,7 +10329,7 @@ static void presentmon(struct wl_listener *listener, void *data) {
 	}
 	m->vrr_last_present_ns = when_ns;
 
-	if (m->present_clock == PRESENT_CLOCK_UNKNOWN) {
+	if (m->pres.present_clock == PRESENT_CLOCK_UNKNOWN) {
 		struct timespec mono, real;
 		clock_gettime(CLOCK_MONOTONIC, &mono);
 		clock_gettime(CLOCK_REALTIME, &real);
@@ -10321,8 +10337,8 @@ static void presentmon(struct wl_listener *listener, void *data) {
 			(uint64_t)mono.tv_sec * 1000000000ull + (uint64_t)mono.tv_nsec;
 		uint64_t real_ns =
 			(uint64_t)real.tv_sec * 1000000000ull + (uint64_t)real.tv_nsec;
-		m->present_skew_mono_ns = (int64_t)when_ns - (int64_t)mono_ns;
-		m->present_skew_real_ns = (int64_t)when_ns - (int64_t)real_ns;
+		m->pres.present_skew_mono_ns = (int64_t)when_ns - (int64_t)mono_ns;
+		m->pres.present_skew_real_ns = (int64_t)when_ns - (int64_t)real_ns;
 		/*
 		 * A page flip that has already happened is at most a few frames behind
 		 * the handler and never ahead of it, so the right clock is the one the
@@ -10331,21 +10347,21 @@ static void presentmon(struct wl_listener *listener, void *data) {
 		 * wider than any plausible latency still cannot confuse them.
 		 */
 		const int64_t near = 1000000000ll; /* 1s */
-		int64_t dm = m->present_skew_mono_ns < 0 ? -m->present_skew_mono_ns
-		                                         : m->present_skew_mono_ns;
-		int64_t dr = m->present_skew_real_ns < 0 ? -m->present_skew_real_ns
-		                                         : m->present_skew_real_ns;
-		m->present_clock = dm < near   ? PRESENT_CLOCK_MONOTONIC
+		int64_t dm = m->pres.present_skew_mono_ns < 0 ? -m->pres.present_skew_mono_ns
+		                                         : m->pres.present_skew_mono_ns;
+		int64_t dr = m->pres.present_skew_real_ns < 0 ? -m->pres.present_skew_real_ns
+		                                         : m->pres.present_skew_real_ns;
+		m->pres.present_clock = dm < near   ? PRESENT_CLOCK_MONOTONIC
 		                   : dr < near ? PRESENT_CLOCK_REALTIME
 		                               : PRESENT_CLOCK_NEITHER;
 		wlr_log(WLR_INFO,
 			"M6A: %s presentation stamp is %s (mono %+.3fms, real %+.3fms)",
 			m->wlr_output->name,
-			m->present_clock == PRESENT_CLOCK_MONOTONIC   ? "CLOCK_MONOTONIC"
-			: m->present_clock == PRESENT_CLOCK_REALTIME  ? "CLOCK_REALTIME"
+			m->pres.present_clock == PRESENT_CLOCK_MONOTONIC   ? "CLOCK_MONOTONIC"
+			: m->pres.present_clock == PRESENT_CLOCK_REALTIME  ? "CLOCK_REALTIME"
 			                                              : "NEITHER CLOCK",
-			(double)m->present_skew_mono_ns / 1.0e6,
-			(double)m->present_skew_real_ns / 1.0e6);
+			(double)m->pres.present_skew_mono_ns / 1.0e6,
+			(double)m->pres.present_skew_real_ns / 1.0e6);
 	}
 
 	/*
@@ -10364,10 +10380,10 @@ static void presentmon(struct wl_listener *listener, void *data) {
 	 * accounting derived from actual presentation rather than inferred from GPU
 	 * timing.
 	 */
-	if (m->present_last_ns && when_ns > m->present_last_ns
-			&& ev->seq > m->present_last_seq) {
-		uint64_t d = when_ns - m->present_last_ns;
-		uint64_t nseq = ev->seq - m->present_last_seq;
+	if (m->pres.present_last_ns && when_ns > m->pres.present_last_ns
+			&& ev->seq > m->pres.present_last_seq) {
+		uint64_t d = when_ns - m->pres.present_last_ns;
+		uint64_t nseq = ev->seq - m->pres.present_last_seq;
 		uint64_t per = d / nseq;
 		/* refresh is in mHz: the period in ns is 1e12/refresh. rendermon()
 		 * spells the same conversion 1.0e6/refresh for milliseconds. An
@@ -10383,28 +10399,28 @@ static void presentmon(struct wl_listener *listener, void *data) {
 		 * average, and count it, because a silently-wrong period would poison
 		 * every prediction built on it. */
 		if (nominal == 0 || (per > nominal / 2 && per < nominal * 2)) {
-			m->present_interval_ns = m->present_interval_ns
-				? (m->present_interval_ns * 7 + per) / 8
+			m->pres.present_interval_ns = m->pres.present_interval_ns
+				? (m->pres.present_interval_ns * 7 + per) / 8
 				: per;
 			if (nseq == 1) {
-				m->present_cadence_1x++;
+				m->pres.present_cadence_1x++;
 			} else if (nseq == 2) {
-				m->present_cadence_2x++;
+				m->pres.present_cadence_2x++;
 			} else {
-				m->present_cadence_3x++;
+				m->pres.present_cadence_3x++;
 			}
 		} else {
-			m->present_interval_rejected++;
+			m->pres.present_interval_rejected++;
 		}
 	}
 	/* The hardware's own guess at the next refresh. Under VRR this is the
 	 * closest thing to a period the display will state, rather than one
 	 * derived from history. */
 	if (ev->refresh > 0) {
-		m->present_hw_refresh_ns = (uint64_t)ev->refresh;
+		m->pres.present_hw_refresh_ns = (uint64_t)ev->refresh;
 	}
 	if (ev->seq != 0) {
-		m->present_seq_available = true;
+		m->pres.present_seq_available = true;
 	}
 
 	/*
@@ -10413,32 +10429,32 @@ static void presentmon(struct wl_listener *listener, void *data) {
 	 * rather than attributed to whatever was in the slot -- a latency series
 	 * quietly built from mismatched pairs would look plausible and be fiction.
 	 */
-	if (m->m8_armed && ev->commit_seq == m->m8_commit_seq) {
-		m->m8_armed = false;
-		if (when_ns > m->m8_arm_ns && when_ns > m->m8_commit_ns) {
-			uint64_t a = when_ns - m->m8_arm_ns;
-			uint64_t c = when_ns - m->m8_commit_ns;
-			m->m8_samples++;
-			m->m8_arm_sum_ns += a;
-			m->m8_commit_sum_ns += c;
-			if (!m->m8_arm_min_ns || a < m->m8_arm_min_ns)
-				m->m8_arm_min_ns = a;
-			if (a > m->m8_arm_max_ns)
-				m->m8_arm_max_ns = a;
-			if (!m->m8_commit_min_ns || c < m->m8_commit_min_ns)
-				m->m8_commit_min_ns = c;
-			if (c > m->m8_commit_max_ns)
-				m->m8_commit_max_ns = c;
+	if (m->pres.m8_armed && ev->commit_seq == m->pres.m8_commit_seq) {
+		m->pres.m8_armed = false;
+		if (when_ns > m->pres.m8_arm_ns && when_ns > m->pres.m8_commit_ns) {
+			uint64_t a = when_ns - m->pres.m8_arm_ns;
+			uint64_t c = when_ns - m->pres.m8_commit_ns;
+			m->pres.m8_samples++;
+			m->pres.m8_arm_sum_ns += a;
+			m->pres.m8_commit_sum_ns += c;
+			if (!m->pres.m8_arm_min_ns || a < m->pres.m8_arm_min_ns)
+				m->pres.m8_arm_min_ns = a;
+			if (a > m->pres.m8_arm_max_ns)
+				m->pres.m8_arm_max_ns = a;
+			if (!m->pres.m8_commit_min_ns || c < m->pres.m8_commit_min_ns)
+				m->pres.m8_commit_min_ns = c;
+			if (c > m->pres.m8_commit_max_ns)
+				m->pres.m8_commit_max_ns = c;
 			uint64_t b = c / AZ_M8_BUCKET_NS;
-			m->m8_hist[b < AZ_M8_BUCKETS - 1 ? b : AZ_M8_BUCKETS - 1]++;
+			m->pres.m8_hist[b < AZ_M8_BUCKETS - 1 ? b : AZ_M8_BUCKETS - 1]++;
 		}
-	} else if (m->m8_armed) {
-		m->m8_unmatched++;
+	} else if (m->pres.m8_armed) {
+		m->pres.m8_unmatched++;
 	}
 
-	m->present_last_ns = when_ns;
-	m->present_last_seq = ev->seq;
-	m->present_count++;
+	m->pres.present_last_ns = when_ns;
+	m->pres.present_last_seq = ev->seq;
+	m->pres.present_count++;
 }
 
 /* Presentation feedback, recorded per output. Wired only under AZ_PACE=1. */
@@ -10466,7 +10482,7 @@ static void pacepresent(struct wl_listener *listener, void *data) {
 // where fixed-interval deferral doesn't apply.
 void rendermon(struct wl_listener *listener, void *data) {
 	Monitor *m = wl_container_of(listener, m, frame);
-	if (m->frame_retry_pending)
+	if (m->pres.frame_retry_pending)
 		return;
 
 	bool eligible = config.render_late && m->render_timer && !m->skiping_frame &&
@@ -10479,7 +10495,7 @@ void rendermon(struct wl_listener *listener, void *data) {
 		 * Otherwise continuous input (e.g. dragging) fires frame events that
 		 * each re-arm (reset) the timer, so it never fires and the render is
 		 * starved -> the display freezes until input stops. */
-		if (m->render_late_pending)
+		if (m->pres.render_late_pending)
 			return;
 
 		struct timespec ts;
@@ -10493,8 +10509,8 @@ void rendermon(struct wl_listener *listener, void *data) {
 		 * page flip slipped a frame) -- back off. A ~1-interval gap while
 		 * rendering continuously means we made it -- reclaim latency slowly.
 		 * A large gap = the output was idle; don't judge that. */
-		if (m->render_late_deferred && m->render_late_last_ns) {
-			uint64_t gap = now_ns - m->render_late_last_ns;
+		if (m->pres.render_late_deferred && m->pres.render_late_last_ns) {
+			uint64_t gap = now_ns - m->pres.render_late_last_ns;
 			if (gap > interval_ns * 3) {
 				/* idle, ignore */
 			} else if (gap > interval_ns + interval_ns / 2) {
@@ -10503,7 +10519,7 @@ void rendermon(struct wl_listener *listener, void *data) {
 				 * slipped looks normal, the cost was the deadline it blew. As
 				 * a plot the misses line up against the frac they happened at,
 				 * which is what says whether the loop is tuned too tight. */
-				m->render_late_frac *= config.render_late_backoff;
+				m->pres.render_late_frac *= config.render_late_backoff;
 				/* Never cut below the point where a deferral can still be
 				 * ARMED. Arming requires delay_ms >= 1.0 below; miss it and
 				 * render_late_deferred stays false -- and the adaptation this
@@ -10522,22 +10538,22 @@ void rendermon(struct wl_listener *listener, void *data) {
 				double arm_floor = 1.5 / interval_ms;
 				if (arm_floor > config.render_late_cap)
 					arm_floor = config.render_late_cap;
-				if (m->render_late_frac < arm_floor)
-					m->render_late_frac = arm_floor;
-				m->render_late_good = 0;
-			} else if (++m->render_late_good >= config.render_late_climb_frames) {
-				m->render_late_frac += config.render_late_climb_step;
-				if (m->render_late_frac > config.render_late_cap)
-					m->render_late_frac = config.render_late_cap;
-				m->render_late_good = 0;
+				if (m->pres.render_late_frac < arm_floor)
+					m->pres.render_late_frac = arm_floor;
+				m->pres.render_late_good = 0;
+			} else if (++m->pres.render_late_good >= config.render_late_climb_frames) {
+				m->pres.render_late_frac += config.render_late_climb_step;
+				if (m->pres.render_late_frac > config.render_late_cap)
+					m->pres.render_late_frac = config.render_late_cap;
+				m->pres.render_late_good = 0;
 			}
 		}
-		m->render_late_last_ns = now_ns;
+		m->pres.render_late_last_ns = now_ns;
 
 		double margin_ms = config.render_late_margin_us / 1000.0;
-		double delay_ms = interval_ms * m->render_late_frac;
+		double delay_ms = interval_ms * m->pres.render_late_frac;
 		/* never defer into the (worst-case) render itself */
-		double cap_ms = interval_ms - m->render_dur_ms - margin_ms;
+		double cap_ms = interval_ms - m->pres.render_dur_ms - margin_ms;
 		if (delay_ms > cap_ms)
 			delay_ms = cap_ms;
 
@@ -10547,8 +10563,8 @@ void rendermon(struct wl_listener *listener, void *data) {
 		if (config.render_late >= 2)
 			wlr_log(WLR_ERROR,
 					"render-late %s: frac=%.2f delay=%.1f dur=%.1f interval=%.1f",
-					m->wlr_output->name, m->render_late_frac, delay_ms,
-					m->render_dur_ms, interval_ms);
+					m->wlr_output->name, m->pres.render_late_frac, delay_ms,
+					m->pres.render_dur_ms, interval_ms);
 
 		/* The same four numbers render-late 2 logs per frame, as curves. The
 		 * loop is a controller: frac climbs by 0.03 every 20 clean frames and
@@ -10558,22 +10574,22 @@ void rendermon(struct wl_listener *listener, void *data) {
 
 		if (delay_ms >= 1.0) {
 			wl_event_source_timer_update(m->render_timer, (int)delay_ms);
-			m->render_late_deferred = true;
-			m->render_late_pending = true;
+			m->pres.render_late_deferred = true;
+			m->pres.render_late_pending = true;
 			return; // render_timer_cb renders when the deadline arrives
 		}
 	}
 
-	m->render_late_deferred = false;
-	m->render_late_pending = false;
+	m->pres.render_late_deferred = false;
+	m->pres.render_late_pending = false;
 	render_monitor(m);
 }
 
 static int render_timer_cb(void *data) {
 	Monitor *m = data;
-	m->render_late_pending = false;
-	if (m->frame_retry_pending) {
-		m->frame_retry_pending = false;
+	m->pres.render_late_pending = false;
+	if (m->pres.frame_retry_pending) {
+		m->pres.frame_retry_pending = false;
 		wlr_output_schedule_frame(m->wlr_output);
 	} else {
 		render_monitor(m);
