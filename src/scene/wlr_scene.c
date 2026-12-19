@@ -19,6 +19,7 @@
 #include <wlr/util/transform.h>
 
 #include "render/color.h"
+#include "render/vulkan/scene/avk_coverage.h"
 #include <scene/fx/blur_data.h>
 #include <scene/fx/clipped_region.h>
 #include <scene/wlr_scene.h>
@@ -297,32 +298,6 @@ static bool scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box,
 	return _scene_nodes_in_box(node, box, iterator, user_data, x, y);
 }
 
-static pixman_region32_t create_corner_location_region(struct fx_corner_radii corners, int x, int y, int width, int height) {
-	pixman_region32_t corner_region;
-	pixman_region32_init(&corner_region);
-	if (corners.top_left) {
-		pixman_region32_union_rect(&corner_region, &corner_region, x, y, corners.top_left, corners.top_left);
-	}
-
-	if (corners.top_right) {
-		pixman_region32_union_rect(&corner_region, &corner_region, x + (width - corners.top_right), y,
-			corners.top_right, corners.top_right);
-	}
-
-	if (corners.bottom_left) {
-		pixman_region32_union_rect(&corner_region, &corner_region, x, y + (height - corners.bottom_left),
-			corners.bottom_left, corners.bottom_left);
-	}
-
-	if (corners.bottom_right) {
-		pixman_region32_union_rect(&corner_region, &corner_region,
-			x + (width - corners.bottom_right), y + (height - corners.bottom_right),
-			corners.bottom_right, corners.bottom_right);
-	}
-
-	return corner_region;
-}
-
 static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
 		pixman_region32_t *opaque) {
 	int width, height;
@@ -339,9 +314,9 @@ static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
 
 		// subtract corners from opaque region
 		if (!fx_corner_radii_is_empty(&scene_rect->corners)) {
-			pixman_region32_t corners = create_corner_location_region(scene_rect->corners, x, y, width, height);
-			pixman_region32_subtract(opaque, opaque, &corners);
-			pixman_region32_fini(&corners);
+			avk_coverage_cut_corners(opaque, x, y, width, height,
+				scene_rect->corners.top_left, scene_rect->corners.top_right,
+				scene_rect->corners.bottom_right, scene_rect->corners.bottom_left);
 		}
 
 		// subtract clipped area from opaque region
@@ -376,9 +351,9 @@ static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
 
 		// subtract the corners from the opaque region
 		if (!fx_corner_radii_is_empty(&scene_buffer->corners)) {
-			pixman_region32_t corners = create_corner_location_region(scene_buffer->corners, x, y, width, height);
-			pixman_region32_subtract(opaque, opaque, &corners);
-			pixman_region32_fini(&corners);
+			avk_coverage_cut_corners(opaque, x, y, width, height,
+				scene_buffer->corners.top_left, scene_buffer->corners.top_right,
+				scene_buffer->corners.bottom_right, scene_buffer->corners.bottom_left);
 		}
 
 		return;

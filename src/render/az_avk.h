@@ -2556,7 +2556,7 @@ static struct avk_image *az_avk_image_for_buffer(struct wlr_buffer *buffer) {
  *
  * Run after the walk has built the command list and BEFORE the frame is
  * recorded, it asks the renderer the same occlusion question the draw will ask
- * (avk_scene_visibility) and compares the answer against `uploaded` -- what
+ * (avk_coverage_visibility) and compares the answer against `uploaded` -- what
  * each image actually holds. A difference is a texel this frame is about to
  * sample and does not have, and it is copied here, synchronously, before the
  * draw that would have shown it.
@@ -2716,7 +2716,7 @@ static void az_avk_frame_visibility(const struct avk_renderer *renderer,
 	if (!any) {
 		return;
 	}
-	avk_scene_visibility(renderer, scene, bounds, az_avk_vis_note, &pass);
+	avk_coverage_visibility(scene, bounds, az_avk_vis_note, &pass);
 
 	wl_list_for_each_safe(entry, tmp, &avk.buffers, link) {
 		if (!entry->has_shortfall) {

@@ -127,6 +127,7 @@ avk_sources = files(
   'pipeline/avk_pipeline.c',
   'scene/avk_blur_dump.c',
   'scene/avk_oracle.c',
+  'scene/avk_coverage.c',
   'scene/avk_render.c',
   'scene/avk_scene.c',
   'sync/avk_sync.c',

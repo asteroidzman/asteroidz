@@ -68,6 +68,10 @@ pcre2_dep = dependency('libpcre2-8')
 # had no work to do, and the coupling was the only reason the dependency
 # survived. See src/scene/wlr_scene.c.
 pixman_dep = dependency('pixman-1')
+test('avk-coverage', executable('test-avk-coverage',
+  'tests/avk-coverage.c', 'src/render/vulkan/scene/avk_coverage.c',
+  include_directories : include_directories('src'),
+  dependencies : [vulkan_dep, pixman_dep, libm], c_args : ['-UNDEBUG']))
 # M6B/D2: ICC matrix-shaper ingest. Already in the dependency closure via
 # wlroots' colour management; named explicitly so the ingest unit can be built
 # and unit-tested without a renderer.

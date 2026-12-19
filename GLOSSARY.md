@@ -20,6 +20,10 @@ _Avoid_: rendered frame, normal frame
 What one output's composited frame is drawn with that belongs to that output: its colour path, its blur cache, and its encode settings. Every frame has one, and it never carries over to another output's frame.
 _Avoid_: frame options, lent state
 
+**Coverage**:
+What each draw in a composited frame touches, and what it certainly hides below it. Culling by coverage may never change a pixel.
+_Avoid_: occlusion (for the rule), visibility (for the draw)
+
 **Torn**:
 A presentation whose flip does not wait for vblank, so the display may switch buffers mid-refresh.
 _Avoid_: async flip, immediate
