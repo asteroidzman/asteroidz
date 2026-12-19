@@ -165,7 +165,8 @@ static bool az_avk_encode_hdr_still(struct wlr_buffer *frame, Monitor *m,
 			|| m->avk->slot == NULL || path == NULL) {
 		return false;
 	}
-	struct avk_image *img = az_avk_image_for_buffer_ex(frame, false, NULL);
+	struct avk_image *img = az_avk_image_for_buffer_ex(frame, false, NULL, NULL,
+		NULL);
 	if (img == NULL) {
 		wlr_log(WLR_ERROR, "hdr still: cannot import the frozen frame");
 		return false;

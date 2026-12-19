@@ -28,6 +28,10 @@ _Avoid_: occlusion (for the rule), visibility (for the draw)
 The part of an output a change obliges the next composited frame to redraw. A change just past the output's edge damages the output only through a blur that reaches it, as the output's own pixels that blur can change.
 _Avoid_: dirty region, invalidation
 
+**Client content**:
+A client's committed pixels as asteroidz holds them for drawing: taken when the client commits, resolved for each composited frame that draws them, and let go once no frame needs them. A frame may draw a previous generation rather than wait for the newest, and then owes a repaint.
+_Avoid_: client buffer (the client's object), texture
+
 **Torn**:
 A presentation whose flip does not wait for vblank, so the display may switch buffers mid-refresh.
 _Avoid_: async flip, immediate
