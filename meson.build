@@ -39,6 +39,11 @@ test('avk-command', executable('test-avk-command',
   'tests/avk-command.c', 'src/render/vulkan/command/avk_command.c',
   include_directories : include_directories('src'),
   dependencies : vulkan_dep, c_args : ['-UNDEBUG']))
+test('capture-container', executable('test-capture-container',
+  'tests/capture-container.c', 'src/render/vulkan/encode/avk_heif.c',
+  'src/render/vulkan/encode/avk_mp4.c', 'src/render/vulkan/avk_log.c',
+  include_directories : include_directories('src'),
+  dependencies : vulkan_dep, c_args : ['-UNDEBUG']))
 test('window-state', executable('test-window-state',
   'tests/window-state.c', include_directories : include_directories('src'),
   c_args : ['-UNDEBUG']))
