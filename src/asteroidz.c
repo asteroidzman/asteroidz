@@ -3689,10 +3689,11 @@ int32_t scroller_edge_scroll_timeout(void *data) {
 /*
  * ── WHAT A RULE MEANS ON A WINDOW THAT IS ALREADY OPEN ────────────────────
  *
- * `live` is a config reload re-applying rules to mapped clients, and ten of
+ * `live` is a config reload re-applying rules to mapped clients, and eleven of
  * these must not be re-applied there. They are not ongoing properties:
  *
- *   isfloating, isfullscreen, isfakefullscreen   how the window OPENED. A rule
+ *   isfloating, isfullscreen, isfakefullscreen,
+ *   ismaximizescreen                             how the window OPENED. A rule
  *     saying open-fullscreen means open fullscreen, not "be fullscreen
  *     forever" -- re-asserting it would drag a window the user had since
  *     tiled back to fullscreen on every reload.
@@ -3743,6 +3744,9 @@ static void apply_rule_properties(Client *c, const ConfigWinRule *r,
 	}
 	if (!live) {
 		APPLY_INT_PROP(c, r, isfakefullscreen);
+	}
+	if (!live) {
+		APPLY_INT_PROP(c, r, ismaximizescreen);
 	}
 	APPLY_INT_PROP(c, r, isnoborder);
 	APPLY_INT_PROP(c, r, isnoshadow);
@@ -4030,6 +4034,9 @@ void applyrules(Client *c) {
 
 	int32_t fullscreen_state_backup =
 		c->isfullscreen || client_wants_fullscreen(c);
+	/* setmon() -> setfloating() clears maximize on a floating window, so
+	 * open-maximized is carried across it the same way fullscreen is. */
+	int32_t maximize_state_backup = c->ismaximizescreen;
 
 	bool should_init_get_focus =
 		!c->isopensilent &&
@@ -4059,6 +4066,10 @@ void applyrules(Client *c) {
 	}
 
 	setfullscreen(c, fullscreen_state_backup, true);
+
+	/* open-maximized. Fullscreen wins when both were asked for. */
+	if (maximize_state_backup && !c->isfullscreen)
+		setmaximizescreen(c, 1, true);
 
 	if (c->isfakefullscreen) {
 		setfakefullscreen(c, 1);

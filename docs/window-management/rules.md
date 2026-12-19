@@ -65,6 +65,7 @@ global setting is off.
 | `isfloating` | integer | `0` / `1` | Force floating state |
 | `isfullscreen` | integer | `0` / `1` | Force fullscreen state |
 | `isfakefullscreen` | integer | `0` / `1` | Force fake-fullscreen state (window stays constrained) |
+| `ismaximizescreen` / `open-maximized` | integer | `0` / `1` | Open maximized: fills the work area, keeping the bar and gaps. Works on floating windows too; fullscreen wins if both are set |
 | `isglobal` | integer | `0` / `1` | Open as global window (sticky across tags) |
 | `ispinned` | integer | `0` / `1` | Open pinned: forced floating, kept on top and visible on every tag of its monitor |
 | `isoverlay` | integer | `0` / `1` | Make it always in top layer |
@@ -519,7 +520,7 @@ so they apply at map time only:
 
 | property | why |
 | --- | --- |
-| `float`, `open-fullscreen`, `open-fakefullscreen` | a decision about the map. Re-applying would drag a window the user had since tiled or un-fullscreened back again |
+| `float`, `open-fullscreen`, `open-fakefullscreen`, `open-maximized` | a decision about the map. Re-applying would drag a window the user had since tiled, un-fullscreened or un-maximized back again |
 | `open-silent`, `tag-silent` | describe the open *event*; there is no open event during a reload |
 | `scratchpad`, `global`, `unglobal`, `overlay`, `pinned` | the user toggles these at runtime, and a reload must not silently revert a live choice |
 

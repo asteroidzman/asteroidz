@@ -186,6 +186,10 @@ static const RuleField rule_schema[] = {
  "video players change their rendering path when told; this gets that without "
  "giving up the layout.",
  RULE_TRISTATE, offsetof(ConfigWinRule, isfakefullscreen), 0, 1, NULL, 0},
+{"ismaximizescreen", "open-maximized", "state", "Open maximized",
+ "Open the window maximized: it fills the work area, keeping the bar and gaps. "
+ "Works for floating windows too.",
+ RULE_TRISTATE, offsetof(ConfigWinRule, ismaximizescreen), 0, 1, NULL, 0},
 {"ispinned", "pinned", "state", "Pinned",
  "Forced floating, kept above everything, and visible on every tag of its "
  "monitor.",
