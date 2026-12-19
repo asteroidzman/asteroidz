@@ -23,19 +23,7 @@
 
 enum { NUM_TYPE_MINUS, NUM_TYPE_PLUS, NUM_TYPE_DEFAULT };
 
-enum { KEY_TYPE_CODE, KEY_TYPE_SYM };
-
-typedef struct {
-	uint32_t keycode1;
-	uint32_t keycode2;
-	uint32_t keycode3;
-} MultiKeycode;
-
-typedef struct {
-	xkb_keysym_t keysym;
-	MultiKeycode keycode;
-	int32_t type;
-} KeySymCode;
+#include "../dispatch/bind_match.h"
 
 typedef struct {
 	uint32_t mod;

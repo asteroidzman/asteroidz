@@ -272,7 +272,7 @@ instead, the same as fullscreen ones.
 
 | Parameter | Type | Values | Description |
 | :--- | :--- | :--- | :--- |
-| `globalkeybinding` | string | `[mod combination][-][key]` | Global keybinding (only works for Wayland apps) |
+| `globalkeybinding` | string | `[mod combination][-][key]` | Global keybinding (only works for Wayland apps). Matched like any bind: the key case-insensitively, Caps Lock ignored. Sent to the first other window the rule's matchers (app id, title, toplevel tag) all match |
 | `isunglobal` | integer | `0` / `1` | Open as unmanaged global window (for desktop pets or camera windows) |
 | `isnamedscratchpad` | integer | `0` / `1` | 0: disable, 1: named scratchpad |
 | `special_workspace` | string | Any | Assign the window to the named [special workspace](/docs/window-management/special-workspaces) on map |

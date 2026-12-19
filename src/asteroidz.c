@@ -143,7 +143,6 @@
 #define ASTEROIDZ_MAX(A, B) ((A) > (B) ? (A) : (B))
 #define ASTEROIDZ_MIN(A, B) ((A) < (B) ? (A) : (B))
 #define GEZERO(A) ((A) >= 0 ? (A) : 0)
-#define CLEANMASK(mask) (mask & ~WLR_MODIFIER_CAPS)
 #define INSIDEMON(A)                                                           \
 	(A->geom.x >= A->mon->m.x && A->geom.y >= A->mon->m.y &&                   \
 	 A->geom.x + A->geom.width <= A->mon->m.x + A->mon->m.width &&             \
@@ -2484,6 +2483,8 @@ static void az_cursor_set_xcursor(const char *name);
  * without re-selecting a shape. */
 static void az_cursor_theme_replaced(void);
 #include "config/parse_config.h"
+_Static_assert((uint32_t)BIND_MOD_CAPS == (uint32_t)WLR_MODIFIER_CAPS,
+			   "bind_match.h ignores Caps Lock by its wlroots bit");
 /* After parse_config.h: the self-check drives set_value_default,
  * override_config and parse_option directly. */
 static void apply_rule_properties(Client *c, const ConfigWinRule *r,
@@ -4563,8 +4564,7 @@ axisnotify(struct wl_listener *listener, void *data) {
 		if (config.axis_bindings_count < 1)
 			break;
 		a = &config.axis_bindings[ji];
-		if (CLEANMASK(mods) == CLEANMASK(a->mod) && // modifiers match
-			adir == a->dir && a->func) { // scroll direction matches and a handler exists
+		if (bind_mods_match(mods, a->mod) && adir == a->dir && a->func) { // scroll direction matches and a handler exists
 			if (event->time_msec - axis_apply_time >
 					config.axis_bind_apply_timeout ||
 				axis_apply_dir * event->delta < 0) {
@@ -4635,7 +4635,7 @@ int32_t ongesture(struct wlr_pointer_swipe_end_event *event) {
 		if (config.gesture_bindings_count < 1)
 			break;
 		g = &config.gesture_bindings[ji];
-		if (CLEANMASK(mods) == CLEANMASK(g->mod) &&
+		if (bind_mods_match(mods, g->mod) &&
 			swipe_fingers == g->fingers_count && motion == g->motion &&
 			g->func) {
 			g->func(&g->arg);
@@ -4961,9 +4961,11 @@ bool handle_buttonpress(struct wlr_pointer_button_event *event) {
 				break;
 			m = &config.mouse_bindings[ji];
 
-			if (CLEANMASK(mods) == CLEANMASK(m->mod) &&
+			/* an unmodified left or right click is never a bind: it
+			 * belongs to the window under the pointer */
+			if (bind_mods_match(mods, m->mod) &&
 				event->button == m->button && m->func &&
-				(CLEANMASK(m->mod) != 0 ||
+				(!bind_mods_match(0, m->mod) ||
 				 (event->button != BTN_LEFT && event->button != BTN_RIGHT))) {
 				m->func(&m->arg);
 				return true;
@@ -8238,15 +8240,8 @@ keybinding(uint32_t state, bool locked, bool repeat, uint32_t mods,
 
 		if ((k->iscommonmode || (k->isdefaultmode && keymode.isdefault) ||
 			 (strcmp(keymode.mode, k->mode) == 0)) &&
-			CLEANMASK(mods) == CLEANMASK(k->mod) &&
-			((k->keysymcode.type == KEY_TYPE_SYM &&
-			  xkb_keysym_to_lower(sym) ==
-				  xkb_keysym_to_lower(k->keysymcode.keysym)) ||
-			 (k->keysymcode.type == KEY_TYPE_CODE &&
-			  (keycode == k->keysymcode.keycode.keycode1 ||
-			   keycode == k->keysymcode.keycode.keycode2 ||
-			   keycode == k->keysymcode.keycode.keycode3))) &&
-			k->func) {
+			bind_mods_match(mods, k->mod) &&
+			bind_key_match(&k->keysymcode, sym, keycode) && k->func) {
 
 			if (!k->ispassapply)
 				handled = 1;
@@ -8279,30 +8274,24 @@ bool keypressglobal(struct wlr_surface *last_surface,
 			break;
 		r = &config.window_rules[ji];
 
-		if (!r->globalkeybinding.mod ||
-			(!r->globalkeybinding.keysymcode.keysym &&
-			 !r->globalkeybinding.keysymcode.keycode.keycode1 &&
-			 !r->globalkeybinding.keysymcode.keycode.keycode2 &&
-			 !r->globalkeybinding.keysymcode.keycode.keycode3))
+		/* a global key always has a modifier: an unset one is a rule
+		 * without a global key at all */
+		if (!r->globalkeybinding.mod)
 			continue;
 
-		/* match key only (case insensitive) ignoring mods */
-		if (((r->globalkeybinding.keysymcode.type == KEY_TYPE_SYM &&
-			  r->globalkeybinding.keysymcode.keysym == keysym) ||
-			 (r->globalkeybinding.keysymcode.type == KEY_TYPE_CODE &&
-			  (r->globalkeybinding.keysymcode.keycode.keycode1 == keycode ||
-			   r->globalkeybinding.keysymcode.keycode.keycode2 == keycode ||
-			   r->globalkeybinding.keysymcode.keycode.keycode3 == keycode))) &&
-			r->globalkeybinding.mod == mods) {
+		/* matched exactly like a key bind: case-insensitive, Caps Lock
+		 * ignored; and the window exactly like a rule: every set matcher */
+		if (bind_mods_match(mods, r->globalkeybinding.mod) &&
+			bind_key_match(&r->globalkeybinding.keysymcode, keysym,
+						   keycode)) {
 			wl_list_for_each(c, &clients, link) {
 				if (c && c != lastc) {
-					appid = client_get_appid(c);
-					title = client_get_title(c);
+					if (!(appid = client_get_appid(c)))
+						appid = broken;
+					if (!(title = client_get_title(c)))
+						title = broken;
 
-					if ((r->title && regex_match(r->title, title) && !r->id) ||
-						(r->id && regex_match(r->id, appid) && !r->title) ||
-						(r->id && regex_match(r->id, appid) && r->title &&
-						 regex_match(r->title, title))) {
+					if (is_window_rule_matches(r, c, appid, title)) {
 						reset = true;
 						wlr_seat_keyboard_enter(seat, client_surface(c),
 												keycodes, 0,

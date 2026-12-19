@@ -52,6 +52,9 @@ wayland_server_dep = dependency('wayland-server',version: '>=1.23.1')
 # way to learn a version requirement. Caught at configure time now.
 wlroots_dep = dependency('wlroots-0.20',version: '>=0.20.2')
 xkbcommon_dep = dependency('xkbcommon')
+test('bind-match', executable('test-bind-match', 'tests/bind-match.c',
+  include_directories : include_directories('src'), dependencies : xkbcommon_dep,
+  c_args : ['-UNDEBUG']))
 libinput_dep = dependency('libinput',version: '>=1.27.1')
 libwayland_client_dep = dependency('wayland-client')
 pcre2_dep = dependency('libpcre2-8')
