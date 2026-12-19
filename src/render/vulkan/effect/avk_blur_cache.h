@@ -49,6 +49,13 @@ enum avk_blur_cache_reason avk_blur_cache_check(
  */
 uint64_t avk_blur_cache_source_hash(const struct avk_cmd *cmds, size_t len);
 
+/*
+ * The background node's dirty edge, as the frame's walk observed it, turned
+ * into the generation the frame's snapshot carries. The walk clears the edge
+ * where it reads it; this counts it.
+ */
+uint64_t avk_blur_cache_observe(struct avk_blur_cache *cache, bool dirty);
+
 /* Add one to the counter for `r` and to the invalidation total. OK counts
  * nothing -- it is not an invalidation. */
 void avk_blur_cache_count_reason(struct avk_blur_cache *cache,

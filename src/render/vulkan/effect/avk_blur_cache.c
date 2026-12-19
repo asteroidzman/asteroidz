@@ -120,6 +120,34 @@ uint64_t avk_blur_cache_source_hash(const struct avk_cmd *cmds, size_t len) {
 	return h == 0 ? 1 : h;
 }
 
+/*
+ * DIRTY EDGE -> GENERATION INCREMENT.
+ *
+ * Every producer of the signal funnels through wlr_scene_optimized_blur
+ * _mark_dirty(): a background layer commit, a blur-parameter change, a resize.
+ * Converting the edge to a counter at the single point where the node is
+ * observed means the renderer never has to know which of them fired, and a
+ * second change arriving while a rebuild is in flight increments again rather
+ * than being swallowed by an already-set bit.
+ *
+ * Counted at OBSERVATION rather than on successful render, deliberately: the
+ * increment is recorded in the snapshot, so a frame that fails to build the
+ * cache leaves the image's generation behind the scene's and it rebuilds next
+ * frame anyway. Latching on success would need the renderer to reach back into
+ * the scene graph after submission, which is precisely the
+ * mutable-state-after-snapshot the design forbids.
+ *
+ * A notification that never arrives is the source digest's to catch: the
+ * generations still agree, and only a fact about the source can notice. See
+ * AVK_BLUR_CACHE_SOURCE below.
+ */
+uint64_t avk_blur_cache_observe(struct avk_blur_cache *cache, bool dirty) {
+	if (dirty) {
+		cache->scene_generation++;
+	}
+	return cache->scene_generation;
+}
+
 enum avk_blur_cache_reason avk_blur_cache_check(
 		const struct avk_blur_cache *cache,
 		uint64_t generation, uint64_t source_hash,

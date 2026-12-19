@@ -288,6 +288,11 @@ struct avk_blur_cache_image {
 struct avk_blur_cache {
 	struct avk_blur_cache_image img[AVK_BLUR_CACHE_KINDS];
 
+	/* The compositor's side: dirty edges observed on the output's background
+	 * node, counted by avk_blur_cache_observe(), never decremented, never
+	 * cleared. The image records below hold the number they were built at. */
+	uint64_t scene_generation;
+
 	uint64_t generation;
 	/*
 	 * ── WHAT THE CACHED PICTURE WAS ACTUALLY BUILT FROM ───────────────────

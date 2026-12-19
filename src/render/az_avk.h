@@ -2937,13 +2937,10 @@ struct az_avk_output {
 	 * is part of this image's identity. A cache keyed on anything less would
 	 * hand a 1080p monitor the 4K monitor's blurred wallpaper.
 	 *
-	 * `generation` is the compositor's side: incremented whenever the scene
-	 * marks the node dirty, never decremented, never cleared. The renderer
-	 * holds its own copy of the number it last built at, and the cache is valid
-	 * exactly while the two agree. See avk_blur_cache in avk_render.h for the
-	 * rest of the validity contract -- geometry, parameters and format.
+	 * See avk_blur_cache in avk_render.h for the validity contract, and
+	 * avk_blur_cache_observe() for how the scene's dirty edge becomes its
+	 * generation.
 	 */
-	uint64_t blur_cache_generation;
 	struct avk_blur_cache blur_cache;
 
 	/*
@@ -3672,15 +3669,15 @@ struct az_avk_walk {
 	 */
 	struct blur_data blur;
 	/*
-	 * M4I. The OUTPUT's monitor-background-blur generation, by pointer, because
-	 * the walk observes the dirty edge and the counter has to outlive the walk.
+	 * M4I. The OUTPUT's monitor background blur cache, which the walk reports
+	 * the background node's dirty edge to (avk_blur_cache_observe()).
 	 *
 	 * Per output and not per scene: two monitors have two wallpapers, two
 	 * extents and two caches, and one shared counter would have a wallpaper
 	 * change on one display rebuild the other's cache -- correct, but at the
 	 * cost of the one frame this whole mechanism exists to avoid.
 	 */
-	uint64_t *mon_blur_generation;
+	struct avk_blur_cache *mon_blur_cache;
 	/*
 	 * M4I. THE ONE OPTIMIZED-BLUR NODE THAT BELONGS TO THIS OUTPUT.
 	 *
@@ -4951,42 +4948,10 @@ static void az_avk_walk_node(struct az_avk_walk *walk,
 		if (dst.width <= 0 || dst.height <= 0) {
 			return;
 		}
-		/*
-		 * DIRTY EDGE -> GENERATION INCREMENT, and the flag is cleared here.
-		 *
-		 * Every producer of the signal funnels through wlr_scene_optimized_blur
-		 * _mark_dirty(): a background layer commit, a blur-parameter change, a
-		 * resize. Converting the edge to a counter at the single point where
-		 * the node is observed means the renderer never has to know which of
-		 * them fired, and a second change arriving while a rebuild is in flight
-		 * increments again rather than being swallowed by an already-set bit.
-		 *
-		 * Cleared at OBSERVATION rather than on successful render, which is the
-		 * opposite of what SceneFX does and is deliberate: the increment has
-		 * already been recorded in the snapshot, so a frame that fails to build
-		 * the cache leaves the renderer's cached generation behind the scene's
-		 * and it rebuilds next frame anyway. Latching on success would need the
-		 * renderer to reach back into the scene graph after submission, which
-		 * is precisely the mutable-state-after-snapshot the design forbids.
-		 */
-		/*
-		 * THE SOURCE DIGEST IS WHAT CATCHES THE SHIPPED DEFECT: the background
-		 * changes and the dirty notification never arrives, so the generation
-		 * stays equal and only a fact about the source can notice. Suppressing
-		 * an invalidation REASON cannot model that -- avk_blur_cache_check()
-		 * returns at the
-		 * first disagreement, so it returns GENERATION and the SOURCE
-		 * comparison below it is never evaluated at all. A fixture built on it
-		 * reports inv_source == 0 and looks like the digest does nothing.
-		 *
-		 * The flag is still CLEARED. Leaving it set would make the next frame
-		 * increment instead, which is a delayed notification rather than a lost
-		 * one.
-		 */
-		if (ob->dirty) {
-			ob->dirty = false;
-			(*walk->mon_blur_generation)++;
-		}
+		/* The edge is cleared where it is observed; what it means for the
+		 * cache is avk_blur_cache_observe()'s to decide. */
+		const bool dirty = ob->dirty;
+		ob->dirty = false;
 		walk->scene->blur_cache.present = true;
 		walk->scene->blur_cache.prefix_end = walk->scene->len;
 		walk->scene->blur_cache.bounds = (struct avk_box){
@@ -5003,7 +4968,8 @@ static void az_avk_walk_node(struct az_avk_walk *walk,
 		walk->scene->blur_cache.noise = bd.noise;
 		walk->scene->blur_cache.apply_effects =
 			blur_data_should_parameters_blur_effects(&bd);
-		walk->scene->blur_cache.generation = *walk->mon_blur_generation;
+		walk->scene->blur_cache.generation =
+			avk_blur_cache_observe(walk->mon_blur_cache, dirty);
 		return;
 	}
 	}
@@ -5871,7 +5837,7 @@ static uint64_t az_avk_frame_record(struct az_avk_frame *f) {
 		.ox = m->scene_output->x,
 		.oy = m->scene_output->y,
 		.blur = wlr_scene_get_blur_data(m->scene_output->scene),
-		.mon_blur_generation = &out->blur_cache_generation,
+		.mon_blur_cache = &out->blur_cache,
 		.mon_blur_node = m->blur,
 		/* ADR-003: one reference for the whole scene, read once per frame. */
 		.scene_ref_nits = config.sdr_reference_luminance,
@@ -7546,8 +7512,8 @@ static cJSON *az_avk_stats_json(void) {
 				hit_k[k] += c->hits_by_kind[k];
 				reb_k[k] += c->rebuilds_by_kind[k];
 			}
-			if (mm->avk->blur_cache_generation > gen_max) {
-				gen_max = mm->avk->blur_cache_generation;
+			if (mm->avk->blur_cache.scene_generation > gen_max) {
+				gen_max = mm->avk->blur_cache.scene_generation;
 			}
 			if ((uint64_t)c->width * c->height
 					> (uint64_t)cache_w * cache_h) {
@@ -7611,7 +7577,7 @@ static cJSON *az_avk_stats_json(void) {
 				cJSON_AddStringToObject(e, "name",
 					mm->wlr_output != NULL ? mm->wlr_output->name : "?");
 				cJSON_AddNumberToObject(e, "generation",
-					(double)mm->avk->blur_cache_generation);
+					(double)mm->avk->blur_cache.scene_generation);
 				cJSON_AddNumberToObject(e, "rebuilds", (double)c->rebuilds);
 				cJSON_AddNumberToObject(e, "hits", (double)c->hits);
 				cJSON_AddNumberToObject(e, "inv_generation",
