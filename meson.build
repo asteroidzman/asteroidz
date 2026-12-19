@@ -72,6 +72,9 @@ test('avk-coverage', executable('test-avk-coverage',
   'tests/avk-coverage.c', 'src/render/vulkan/scene/avk_coverage.c',
   include_directories : include_directories('src'),
   dependencies : [vulkan_dep, pixman_dep, libm], c_args : ['-UNDEBUG']))
+test('frame-damage', executable('test-frame-damage', 'tests/frame-damage.c',
+  include_directories : include_directories('src'),
+  dependencies : pixman_dep, c_args : ['-UNDEBUG']))
 # M6B/D2: ICC matrix-shaper ingest. Already in the dependency closure via
 # wlroots' colour management; named explicitly so the ingest unit can be built
 # and unit-tested without a renderer.

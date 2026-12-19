@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include "avk_blur_dump.h"
 #include "../effect/avk_blur_cache.h"
+#include "render/az_frame_damage.h"
 #include "../debug/avk_debug.h"
 
 #include <inttypes.h>
@@ -368,34 +369,13 @@ static bool az_foreign(const struct avk_image *image) {
 	return avk_image_is_foreign(image);
 }
 
-/*
- * ── REGION ARITHMETIC FOR DAMAGE ──────────────────────────────────────────
- *
- * Two small helpers rather than a dependency. wlroots has wlr_region_expand()
- * and it does exactly this, but nothing under src/render/vulkan/ links against
- * wlroots -- the meson source list enforces that -- and one function
- * is a smaller price than the exception would be.
- */
-
-/* Dilate every rectangle of `src` by a per-edge support, into an already
- * initialised `dst`, which may not alias `src`. Rounded OUTWARD on every edge:
- * a damage region rounded inward is a stale pixel. */
+/* Dilate by a blur's per-edge support, rounded OUTWARD on every edge: a
+ * damage region rounded inward is a stale pixel. */
 static void az_region_expand(pixman_region32_t *dst,
 		const pixman_region32_t *src, const struct avk_blur_support *by) {
-	int32_t l = (int32_t)ceilf(by->left);
-	int32_t t = (int32_t)ceilf(by->top);
-	int32_t r = (int32_t)ceilf(by->right);
-	int32_t b = (int32_t)ceilf(by->bottom);
-
-	int count = 0;
-	const pixman_box32_t *rects = pixman_region32_rectangles(
-		(pixman_region32_t *)src, &count);
-	pixman_region32_clear(dst);
-	for (int i = 0; i < count; i++) {
-		pixman_region32_union_rect(dst, dst, rects[i].x1 - l, rects[i].y1 - t,
-			(unsigned)(rects[i].x2 - rects[i].x1 + l + r),
-			(unsigned)(rects[i].y2 - rects[i].y1 + t + b));
-	}
+	az_damage_expand(dst, src, (int32_t)ceilf(by->left),
+		(int32_t)ceilf(by->top), (int32_t)ceilf(by->right),
+		(int32_t)ceilf(by->bottom));
 }
 
 static uint64_t az_region_area(const pixman_region32_t *region) {

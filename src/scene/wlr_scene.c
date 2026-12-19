@@ -19,6 +19,7 @@
 #include <wlr/util/transform.h>
 
 #include "render/color.h"
+#include "render/az_frame_damage.h"
 #include "render/vulkan/scene/avk_coverage.h"
 #include <scene/fx/blur_data.h>
 #include <scene/fx/clipped_region.h>
@@ -458,8 +459,9 @@ static void transform_output_box(struct wlr_box *box, const struct render_data *
  * it here is the change M4F.2C.4a made while mistaking a wrongly sized
  * attachment for a damage-clipping bug.
  *
- * A generic clip_to_output() would take either without comment. These two names
- * are deliberately specific, so that a wrong-space call reads wrong.
+ * A generic clip_to_output() would take either without comment. This name is
+ * deliberately specific, so that a wrong-space call reads wrong; the clip
+ * itself is az_frame_damage_split().
  */
 static void scene_output_attachment_extent(const struct wlr_output *output,
 		int *width, int *height) {
@@ -467,11 +469,6 @@ static void scene_output_attachment_extent(const struct wlr_output *output,
 	*height = output->height;
 }
 
-/* Damage clipped to the extent of the buffer it will be rendered into. */
-static void clip_damage_to_attachment_extent(pixman_region32_t *dst,
-		const pixman_region32_t *src, int att_width, int att_height) {
-	pixman_region32_intersect_rect(dst, src, 0, 0, att_width, att_height);
-}
 
 /*
  * ── THE DAMAGE RING'S ONE INVARIANT ───────────────────────────────────────
@@ -577,9 +574,11 @@ static void scene_output_damage(struct wlr_scene_output *scene_output,
 	int att_width, att_height;
 	scene_output_attachment_extent(output, &att_width, &att_height);
 
-	pixman_region32_t clipped;
+	pixman_region32_t clipped, reach;
 	pixman_region32_init(&clipped);
-	clip_damage_to_attachment_extent(&clipped, damage, att_width, att_height);
+	pixman_region32_init(&reach);
+	az_frame_damage_split(damage, att_width, att_height,
+		scene_output->blur_halo, &clipped, &reach);
 
 	if (!pixman_region32_empty(&clipped)) {
 		if (az_dmg_trace()) {
@@ -649,33 +648,15 @@ static void scene_output_damage(struct wlr_scene_output *scene_output,
 	 * content. Presentation and source stay separate; only the damage that
 	 * announces the change is expressed in the presenting output's own space.
 	 */
-	if (scene_output->blur_halo > 0) {
-		int h = scene_output->blur_halo;
-		pixman_region32_t halo;
-		pixman_region32_init(&halo);
-		pixman_region32_intersect_rect(&halo, damage, -h, -h,
-			(unsigned)(att_width + 2 * h),
-			(unsigned)(att_height + 2 * h));
-		pixman_region32_subtract(&halo, &halo, &clipped);
-		if (!pixman_region32_empty(&halo)) {
-			pixman_region32_t reach;
-			pixman_region32_init(&reach);
-			wlr_region_expand(&reach, &halo, h);
-			pixman_region32_intersect_rect(&reach, &reach, 0, 0,
-				att_width, att_height);
-			if (!pixman_region32_empty(&reach)) {
-				wlr_output_schedule_frame(scene_output->output);
-				scene_ring_add_checked(scene_output, &reach, att_width,
-					att_height);
-				pixman_region32_union(&scene_output->pending_commit_damage,
-					&scene_output->pending_commit_damage, &reach);
-				scene_output->halo_damage_records++;
-			}
-			pixman_region32_fini(&reach);
-		}
-		pixman_region32_fini(&halo);
+	if (!pixman_region32_empty(&reach)) {
+		wlr_output_schedule_frame(scene_output->output);
+		scene_ring_add_checked(scene_output, &reach, att_width, att_height);
+		pixman_region32_union(&scene_output->pending_commit_damage,
+			&scene_output->pending_commit_damage, &reach);
+		scene_output->halo_damage_records++;
 	}
 
+	pixman_region32_fini(&reach);
 	pixman_region32_fini(&clipped);
 }
 

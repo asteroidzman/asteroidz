@@ -24,6 +24,10 @@ _Avoid_: frame options, lent state
 What each draw in a composited frame touches, and what it certainly hides below it. Culling by coverage may never change a pixel.
 _Avoid_: occlusion (for the rule), visibility (for the draw)
 
+**Frame damage**:
+The part of an output a change obliges the next composited frame to redraw. A change just past the output's edge damages the output only through a blur that reaches it, as the output's own pixels that blur can change.
+_Avoid_: dirty region, invalidation
+
 **Torn**:
 A presentation whose flip does not wait for vblank, so the display may switch buffers mid-refresh.
 _Avoid_: async flip, immediate
