@@ -1663,6 +1663,8 @@ static void mon_content_metadata_changed(struct wlr_surface *surface);
  * defined, same as above. One definition of "what covers this output", and one
  * of "what colour did this surface declare". */
 static Client *mon_hdr_scanout_candidate(Monitor *m);
+static uint64_t mon_content_metadata(Monitor *m, double *out_min,
+		double *out_max, double *out_cll, double *out_fall);
 static const struct wlr_image_description_v1_data *az_cm_surface_description(
 	struct wlr_surface *surface);
 /*
@@ -3099,9 +3101,6 @@ void clear_fullscreen_flag(Client *c) {
 }
 
 void client_pending_fullscreen_state(Client *c, int32_t isfullscreen) {
-	const bool was_fullscreen = c->isfullscreen != 0;
-	const bool now_fullscreen = isfullscreen != 0;
-
 	c->isfullscreen = isfullscreen;
 
 	if (c->foreign_toplevel && !c->iskilling)
@@ -3133,11 +3132,30 @@ void client_pending_fullscreen_state(Client *c, int32_t isfullscreen) {
 	 * inside the densest burst, which is a blocked event loop being felt as a
 	 * pointer that freezes and jumps.
 	 *
-	 * A call that does not change the flag cannot change whether this client
-	 * is a scanout candidate, so there is nothing for the commit to pick up.
+	 * ── AND NOT ON THE FLAG AT ALL ───────────────────────────────────────
+	 *
+	 * The gate that replaced it compared the flag before and after -- but
+	 * setfullscreen writes c->isfullscreen before calling this, so through
+	 * the main path "before" was already "after" and nothing ever armed.
+	 * Entering fullscreen hid that: the client's next commit reaches
+	 * mon_content_metadata_changed() as the new candidate. Leaving did not:
+	 * with no candidate left nothing commits as one, and the connector kept
+	 * the departed window's mastering values -- an HDR video left fullscreen
+	 * on a monitor that stays HDR.
+	 *
+	 * So ask what the commit would actually change: the metadata the
+	 * connector should carry now, against what it carries. The same identity
+	 * mon_content_metadata_changed() compares, so a transition that moves no
+	 * value -- gamescope or an SDR window going fullscreen -- arms nothing,
+	 * and one that does arms exactly once, whoever wrote the flag first.
 	 */
-	if (c->mon && c->mon->hdr && was_fullscreen != now_fullscreen)
-		c->mon->hdr_pending_change = true;
+	Monitor *m = c->mon;
+	if (m && m->hdr) {
+		double min, max, cll, fall;
+		if (mon_content_metadata(m, &min, &max, &cll, &fall) !=
+			m->content_metadata_identity)
+			m->hdr_pending_change = true;
+	}
 }
 
 void client_pending_maximized_state(Client *c, int32_t ismaximized) {
