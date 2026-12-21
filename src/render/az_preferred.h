@@ -146,18 +146,19 @@ static inline void az_preferred_resolve(struct wlr_surface *surface,
 		return;
 	}
 	out->mon = m;
-	out->hdr = m->hdr > 0;
+	const struct az_display_color *color = &m->display_color;
+	out->hdr = color->hdr;
 	out->bt2020 = out->hdr;
 	if (out->hdr) {
 		/* The rule's values, with the same defaults mon_state_apply_color uses
 		 * when a rule is silent -- so what a client is told and what the
 		 * connector is told cannot disagree. */
-		out->max_luminance = m->hdr_max_luminance > 0
-			? m->hdr_max_luminance : 1000.0f;
-		out->min_luminance = m->hdr_min_luminance >= 0
-			? m->hdr_min_luminance : 0.005f;
-		out->max_fall = m->hdr_max_fall > 0
-			? m->hdr_max_fall : out->max_luminance;
+		out->max_luminance = color->max_luminance > 0
+			? color->max_luminance : 1000.0f;
+		out->min_luminance = color->min_luminance >= 0
+			? color->min_luminance : 0.005f;
+		out->max_fall = color->max_fall > 0
+			? color->max_fall : out->max_luminance;
 	} else {
 		/* SDR: the scene reference, which is what an SDR display's white IS
 		 * under ADR-003. Not a panel measurement and not claimed as one. */

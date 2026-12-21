@@ -589,12 +589,7 @@ bool apply_rule_to_state(Monitor *m, const ConfigMonitorRule *rule,
 						 struct wlr_output_state *state, int vrr, int custom);
 bool monitor_matches_rule(Monitor *m, const ConfigMonitorRule *rule);
 bool monitor_merge_rules(Monitor *m, ConfigMonitorRule *out);
-void mon_state_apply_color(Monitor *m, struct wlr_output_state *state);
 void mon_load_icc_profile(Monitor *m, const char *path);
-/* C3's derivation. Declared here because the config-reload path builds an
- * output state of its own and must re-derive from it -- see the call site. */
-static void mon_derive_color_state(Monitor *m,
-	const struct wlr_output_state *state);
 void client_update_blur(Client *c);
 void layer_update_blur(LayerSurface *l);
 
@@ -5077,52 +5072,11 @@ void reapply_monitor_rules(void) {
 				wlr_output_state_set_enabled(&state, true);
 				m->asleep = 0;
 			}
-			mon_state_apply_color(m, &state);
-			/*
-			 * AND DERIVE, which this path did not do.
-			 *
-			 * Every other place that builds an output state pairs these two
-			 * (createmon, the output-rule apply, the HDR pending-change
-			 * commit); this one applied the colour and left `m->color_state`
-			 * holding whatever the last derivation decided. Nothing depended
-			 * on it while a reload could not change the answer -- bit depth
-			 * and HDR both go through their own paths -- but M6B/G2 made
-			 * `icc-profile` a reload-changeable input to the derivation, so a
-			 * profile added to a monitor rule would load its shaper and never
-			 * reach the encode pass. Derived here for the same reason as at
-			 * createmon: it cannot fail, and skipping it leaves a stale struct
-			 * that reads as a valid one.
-			 */
-			mon_derive_color_state(m, &state);
 			wlr_output_layout_add(output_layout, m->wlr_output, mx, my);
-			wlr_output_commit_state(m->wlr_output, &state);
-			/*
-			 * ── AND TELL THE CLIENTS, WHICH THIS PATH DID NOT ─────────────
-			 *
-			 * The three writes above -- hdr_max_luminance, hdr_min_luminance,
-			 * hdr_max_fall -- are direct inputs to az_preferred_resolve() and
-			 * are hashed into its identity, so a reload that edits
-			 * `max-luminance 400` to `max-luminance 1000` changes the answer
-			 * for every surface on this output. Nothing announced it.
-			 *
-			 * hdr_resolve() above does not cover this. It announces when the
-			 * HDR STATE flips, and returns early when the effective value did
-			 * not move -- which is exactly the case here: the display was HDR
-			 * before the reload and is HDR after it, only brighter. A
-			 * luminance-only edit therefore reached the connector and no
-			 * client, leaving every wp-cm and frog client tone-mapping for the
-			 * ceiling that was configured at startup.
-			 *
-			 * AFTER the commit, not before: the announcement must describe the
-			 * state the output is actually in, which is the same ordering
-			 * rendermon() states at length for the pending-change path.
-			 *
-			 * Costs nothing when nothing moved. Both frontends compare
-			 * az_preferred's identity before emitting, so a reload that did
-			 * not touch a luminance produces zero protocol traffic.
-			 */
-			mon_send_preferred_descriptions(m);
-			frog_send_preferred_metadata_all(m);
+			if (!az_color_commit(m, &state, true)) {
+				wlr_log(WLR_ERROR, "output %s: monitor rule commit rejected",
+					m->wlr_output->name);
+			}
 		}
 
 		wlr_output_state_finish(&state);

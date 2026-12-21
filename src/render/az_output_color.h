@@ -25,6 +25,14 @@
 #define AZ_OUTPUT_COLOR_H
 
 #include <stdbool.h>
+#include <stdint.h>
+
+/* The panel preferences and content identity of one output commit. */
+struct az_display_color {
+	bool hdr;
+	float max_luminance, min_luminance, max_fall;
+	uint64_t content_identity;
+};
 
 #include "render/az_lum.h"
 #include "render/color/az_color.h"

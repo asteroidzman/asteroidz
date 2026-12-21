@@ -253,48 +253,19 @@ static void az_present_color_change(Monitor *m) {
 			"hdr=%d (%" PRIu64 " so far)", m->wlr_output->name,
 			(int)m->hdr, m->hdr_state_commits);
 	}
-	mon_state_apply_color(m, &state);
-	mon_derive_color_state(m, &state);
-	if (az_output_build_frame(m, &state)) {
-		if (!az_present_commit(m, &state, false)) {
-			wlr_log(WLR_ERROR,
-					"HDR pending-change commit failed on %s, retraining",
-					m->wlr_output->name);
-			az_output_commit_failed(m);
-			monitor_start_retrain(m, 50);
-		}
-	} else {
-		wlr_log(WLR_ERROR,
-				"HDR pending-change: failed to build state for %s, retraining",
-				m->wlr_output->name);
-		/* don't silently give up: without the retrain, the output is
-		 * left rendering the OLD color state indefinitely, while
-		 * m->hdr already reports the new (unapplied) value */
-		monitor_start_retrain(m, 50);
-	}
+	struct az_display_color candidate = az_color_prepare(m, &state);
+	bool built = az_output_build_frame(m, &state);
+	bool landed = built && az_present_commit(m, &state, false);
 	wlr_output_state_finish(&state);
 	m->hdr_pending_change = false;
-	/*
-	 * M6B/D6. HERE, AND NOT IN hdr_resolve(). What a surface should prefer
-	 * is read off `wlr_output->image_description`, which only becomes
-	 * current when the state COMMITS -- hdr_resolve merely sets the pending
-	 * flag. Announcing from there would state the description the output is
-	 * about to leave, which is worse than silence: a client would retarget
-	 * to PQ at the moment the output dropped out of it.
-	 *
-	 * Unconditional on reaching here, failure branches included: a failed
-	 * commit leaves the output on its OLD description, and re-stating the
-	 * truth costs a comparison inside wlroots (it suppresses an identical
-	 * description) while a missed update leaves a client tone-mapping for a
-	 * display state that no longer exists.
-	 */
-	mon_send_preferred_descriptions(m);
-	/* M6B/D6. And the frog path, which carries what wp-cm currently
-	 * cannot: wlroots drops a preferred description's mastering
-	 * luminances and max_cll/max_fall, so this is the only route by which
-	 * a client learns the panel's actual ceiling. Same moment, same
-	 * reason. */
-	frog_send_preferred_metadata_all(m);
+	az_color_finish(m, candidate, landed, true);
+	if (!landed) {
+		wlr_log(WLR_ERROR, "HDR pending-change %s failed on %s, retraining",
+			built ? "commit" : "build", m->wlr_output->name);
+		if (built)
+			az_output_commit_failed(m);
+		monitor_start_retrain(m, 50);
+	}
 }
 
 /* M-8 and the commit-time counters, for a composited synced frame that

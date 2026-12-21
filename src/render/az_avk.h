@@ -2683,8 +2683,7 @@ static bool az_avk_output_supported(Monitor *m,
 	 * transition it is a commit behind the colour state this check compares it
 	 * against. render_monitor's hdr_pending_change branch does, in order:
 	 *
-	 *     mon_state_apply_color(m, &state);   // pending: description -> NULL
-	 *     mon_derive_color_state(m, &state);  // m->color_state -> SDR/LUT1D
+	 *     az_color_prepare(m, &state);       // pending description and SDR/LUT1D
 	 *     az_output_build_frame(m, &state);   // ...builds HERE
 	 *     wlr_output_commit_state(...);       // ...and only now is it true
 	 *

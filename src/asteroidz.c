@@ -1344,12 +1344,8 @@ struct Monitor {
 	 * the encode transfer function, the primaries+saturation matrix, the scene
 	 * reference and the tone map's ceiling.
 	 *
-	 * DERIVED, NEVER SET DIRECTLY. mon_state_apply_color() is the only writer,
-	 * and it recomputes the whole struct from the state it is about to commit
-	 * -- so there is no partial update and no field that can go stale on its
-	 * own. Nothing renders from it yet (C6/C7 wire that), which is deliberate:
-	 * having it observable BEFORE anything reads it is what lets the model be
-	 * checked against real outputs while a wrong answer still costs nothing.
+	 * Derived for the frame being built. Client preferences use display_color,
+	 * which advances only after the output accepts the change.
 	 */
 	struct az_output_color_state color_state;
 	/* Whether AVK composites this output through Path A (the _SRGB
@@ -1439,7 +1435,7 @@ struct Monitor {
 	 * flag somebody has to remember to clear. The comparison is what keeps this
 	 * from being a modeset storm: see mon_content_metadata_changed().
 	 */
-	uint64_t content_metadata_identity;
+	struct az_display_color display_color;
 
 	/* AVK's per-output state: its own swapchain and the renderer built for
 	 * this output's colour format. NULL under AVK, which is always, and
@@ -2496,6 +2492,10 @@ static bool az_avk_encode_hdr_still(struct wlr_buffer *frame, Monitor *m,
  */
 static void az_cursor_set_xcursor(const char *name);
 static bool az_cursor_apply_style(const char *theme, uint32_t size, int timeout_ms);
+static uint64_t mon_state_apply_color(Monitor *m, struct wlr_output_state *state);
+static void mon_derive_color_state(Monitor *m, const struct wlr_output_state *state,
+	const struct az_display_color *color);
+#include "render/az_color_change.h"
 #include "config/parse_config.h"
 _Static_assert((uint32_t)BIND_MOD_CAPS == (uint32_t)WLR_MODIFIER_CAPS,
 			   "bind_match.h ignores Caps Lock by its wlroots bit");
@@ -3183,7 +3183,7 @@ void client_pending_fullscreen_state(Client *c, int32_t isfullscreen) {
 	if (m && m->hdr) {
 		double min, max, cll, fall;
 		if (mon_content_metadata(m, &min, &max, &cll, &fall) !=
-			m->content_metadata_identity)
+			m->display_color.content_identity)
 			m->hdr_pending_change = true;
 	}
 }
@@ -6668,7 +6668,7 @@ static Client *mon_hdr_scanout_candidate(Monitor *m) {
  * Extracted from mon_state_apply_color() so that "what would we fold in" can be
  * asked WITHOUT building an output state and committing it. The identity it
  * returns is over exactly the four values that reach the connector, so a
- * comparison against m->content_metadata_identity answers "has the picture
+ * comparison against m->display_color.content_identity answers "has the picture
  * changed" and nothing wider: a repaint, a damage event, or a commit that
  * restates the same metadata all hash equal.
  *
@@ -6771,7 +6771,7 @@ static void mon_content_metadata_changed(struct wlr_surface *surface) {
 	}
 	double min, max, cll, fall;
 	uint64_t identity = mon_content_metadata(m, &min, &max, &cll, &fall);
-	if (identity == m->content_metadata_identity) {
+	if (identity == m->display_color.content_identity) {
 		return;
 	}
 	m->hdr_pending_change = true;
@@ -6805,7 +6805,7 @@ static void mon_content_metadata_changed(struct wlr_surface *surface) {
  * pixel depends on it being right.
  */
 static void mon_derive_color_state(Monitor *m,
-		const struct wlr_output_state *state) {
+		const struct wlr_output_state *state, const struct az_display_color *color) {
 	struct wlr_output *wlr_output = m->wlr_output;
 	/*
 	 * The format comes from the STATE when the state carries one and from the
@@ -6819,9 +6819,9 @@ static void mon_derive_color_state(Monitor *m,
 	struct az_output_desc desc = {
 		.bits_per_channel = (fmt == DRM_FORMAT_XRGB2101010
 			|| fmt == DRM_FORMAT_ARGB2101010) ? 10 : 8,
-		.hdr = m->hdr != 0,
+		.hdr = color->hdr,
 		.has_icc = m->icc_transform != NULL,
-		.hdr_max_nits = m->hdr_max_luminance,
+		.hdr_max_nits = color->max_luminance,
 		.scene_ref_nits = config.sdr_reference_luminance,
 		.sdr_saturation = config.sdr_saturation,
 		/* Global, not per-output: a look is the operator's taste in a
@@ -6974,7 +6974,8 @@ static int mon_connector_max_bpc(Monitor *m) {
 	return v <= 0 ? -1 : (int)v;
 }
 
-void mon_state_apply_color(Monitor *m, struct wlr_output_state *state) {
+static uint64_t mon_state_apply_color(Monitor *m, struct wlr_output_state *state) {
+	uint64_t identity = 0;
 	struct wlr_output *wlr_output = m->wlr_output;
 
 	if (m->hdr) {
@@ -7005,11 +7006,11 @@ void mon_state_apply_color(Monitor *m, struct wlr_output_state *state) {
 			/*
 			 * THE SAME RESOLVER mon_content_metadata_changed() ASKS. Sharing
 			 * it is what makes the arming decision honest: the identity it
-			 * compares against is recorded here, from the values that are
+			 * compares against is staged here, from the values that are
 			 * about to be handed to the connector, so "unchanged" cannot mean
 			 * "unchanged according to a second, drifting copy of this logic".
 			 */
-			m->content_metadata_identity = mon_content_metadata(m,
+			identity = mon_content_metadata(m,
 				&mastering_min, &mastering_max, &max_cll, &max_fall);
 
 			const struct wlr_output_image_description image_description = {
@@ -7059,7 +7060,8 @@ void mon_state_apply_color(Monitor *m, struct wlr_output_state *state) {
 	 * as spurious "swapchain failed test" rejections that only affect
 	 * the HDR-enable direction, since disable never had this extra
 	 * check). The real commit right after this call is the actual
-	 * source of truth; its caller falls back to a retrain on failure. */
+	 * source of truth. */
+	return identity;
 }
 
 
@@ -7242,13 +7244,7 @@ void createmon(struct wl_listener *listener, void *data) {
 	wlr_output_state_set_enabled(&state, !prefer_disable);
 	if (prefer_disable)
 		m->asleep = 0;
-	/* headless (virtual) outputs have no real connector: skip HDR/color
-	 * state, it can crash or fail the commit */
-	if (!wlr_output_is_headless(wlr_output))
-		mon_state_apply_color(m, &state);
-	/* EVERY output, virtual ones included -- see mon_derive_color_state(). */
-	mon_derive_color_state(m, &state);
-	if (!wlr_output_commit_state(wlr_output, &state)) {
+	if (!az_color_commit(m, &state, false)) {
 		/* A rejected initial commit is not survivable if ignored, and it was
 		 * ignored: the output stays !enabled, and the very next updatemons --
 		 * which runs as the output_layout `change` listener, i.e. from inside
@@ -7274,6 +7270,7 @@ void createmon(struct wl_listener *listener, void *data) {
 		if (!wlr_output_commit_state(wlr_output, &state))
 			wlr_log(WLR_ERROR, "output %s: fallback commit also rejected",
 					wlr_output->name);
+		mon_derive_color_state(m, NULL, &m->display_color);
 	}
 	wlr_output_state_finish(&state);
 
@@ -9803,9 +9800,8 @@ static int monitor_retrain_step(void *data) {
 		/* phase 1: restore the real mode with full HDR/color state */
 		if (m->retrain_restore_mode)
 			wlr_output_state_set_mode(&state, m->retrain_restore_mode);
-		mon_state_apply_color(m, &state);
-		mon_derive_color_state(m, &state);
-		wlr_output_commit_state(m->wlr_output, &state);
+		if (!az_color_commit(m, &state, true))
+			wlr_log(WLR_ERROR, "output %s: colour restore rejected", m->wlr_output->name);
 		m->retrain_phase = 0;
 		m->retrain_restore_mode = NULL;
 		wlr_output_schedule_frame(m->wlr_output);
@@ -11330,8 +11326,7 @@ static void mon_send_preferred_descriptions(Monitor *m) {
 static void mon_send_preferred_descriptions_all(void) {
 	Monitor *m;
 	wl_list_for_each(m, &mons, link) {
-		mon_send_preferred_descriptions(m);
-		frog_send_preferred_metadata_all(m);
+		az_color_notify(m);
 	}
 }
 

@@ -702,7 +702,7 @@ int32_t set_output_icc(const Arg *arg) {
 	 * intermediate that holds nothing yet, and the first frame into a fresh one
 	 * is forced full anyway.
 	 */
-	mon_derive_color_state(m, NULL);
+	mon_derive_color_state(m, NULL, &m->display_color);
 	if (m->scene_output != NULL) {
 		wlr_damage_ring_add_whole(&m->scene_output->damage_ring);
 		wlr_output_schedule_frame(m->wlr_output);
