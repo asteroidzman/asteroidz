@@ -44,6 +44,9 @@ test('capture-container', executable('test-capture-container',
   'src/render/vulkan/encode/avk_mp4.c', 'src/render/vulkan/avk_log.c',
   include_directories : include_directories('src'),
   dependencies : vulkan_dep, c_args : ['-UNDEBUG']))
+test('frame-attempt', executable('test-frame-attempt',
+  'tests/frame-attempt.c', include_directories : include_directories('src'),
+  dependencies : libm, c_args : ['-UNDEBUG']))
 test('color-change', executable('test-color-change',
   'tests/color-change.c', include_directories : include_directories('src'),
   dependencies : libm, c_args : ['-UNDEBUG']))
