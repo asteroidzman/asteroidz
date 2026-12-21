@@ -72,3 +72,8 @@ _Avoid_: overview state
 
 **Cursor theme replacement**:
 A change of cursor theme or size that preserves the selected shape or client-provided cursor and whether the cursor is hidden.
+
+## Monitor configuration
+
+**Monitor rule**:
+A set of settings for monitors that match all of its selection criteria. Matching rules apply in configuration order, with each later rule overriding only the settings it specifies.

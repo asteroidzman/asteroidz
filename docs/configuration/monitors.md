@@ -5,7 +5,9 @@ description: Manage display outputs, resolution, scaling, and tearing.
 
 ## Monitor Rules
 
-You can configure each display output individually using the `monitorrule` keyword.
+Use an `output` block to configure a display. Quoted values in the block preserve commas, including those in ICC profile paths. The legacy `monitorrule` form still treats commas as field separators.
+
+An unknown field, an invalid bit depth or a missing selector rejects the entire rule. The parser reports the error and continues reading later rules.
 
 **Syntax:**
 

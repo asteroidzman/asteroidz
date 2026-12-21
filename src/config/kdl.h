@@ -34,6 +34,14 @@ typedef struct {
 	KdlValueType type;
 } KdlEntry;
 
+/* A KDL boolean maps to the legacy "1"/"0" the option parsers expect (they
+ * use atoi); everything else passes through as its decoded string. */
+static inline const char *kdl_legacy_value(const KdlEntry *e) {
+	if (e->type == KDL_BOOL)
+		return strcmp(e->value, "true") == 0 ? "1" : "0";
+	return e->value;
+}
+
 /* Where a node's bytes are in the document it was parsed from.
  *
  * Byte offsets rather than pointers, so they stay valid after the text buffer

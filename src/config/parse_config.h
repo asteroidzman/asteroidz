@@ -124,24 +124,7 @@ typedef struct {
 } ConfigWinRule;
 
 
-typedef struct {
-	const char *name;			 // Monitor name
-	char *make, *model, *serial; // may be NULL
-	int32_t rr;					 // Rotate and flip (assume integer)
-	float scale;				 // Monitor scale factor
-	int32_t x, y;				 // Monitor position
-	int32_t width, height;		 // Monitor resolution
-	float refresh;				 // Refresh rate
-	int32_t vrr;				 // variable refresh rate
-	int32_t custom;				 // enable custom mode
-	int32_t hdr;				 // enable HDR (BT.2020 + PQ) output
-	int32_t disable;			 // keep this output disabled
-	int32_t bitdepth;			 // framebuffer bit depth (8 or 10, 0 = auto)
-	float hdr_max_luminance;	 // display peak luminance (cd/m2), 0 = unset
-	float hdr_min_luminance;	 // display min luminance (cd/m2), 0 = unset
-	float hdr_max_fall;			 // max frame-average luminance, 0 = unset
-	char *icc_profile;			 // ICC/ICM profile path (SDR mode), NULL = none
-} ConfigMonitorRule;
+#include "monitor-rule-schema.h"
 
 // Modified macro definition
 #define CHVT(n)                                                                \
@@ -2522,126 +2505,8 @@ bool parse_option(Config *config, char *key, char *value) {
 			config->overlaycolor_set = true;
 		}
 	} else if (strcmp(key, "monitorrule") == 0) {
-		config->monitor_rules =
-			realloc(config->monitor_rules, (config->monitor_rules_count + 1) *
-											   sizeof(ConfigMonitorRule));
-		if (!config->monitor_rules) {
-			fprintf(stderr,
-					"\033[1m\033[31m[ERROR]:\033[33m Failed to allocate "
-					"memory for monitor rules\n");
-			return false;
-		}
-
-		ConfigMonitorRule *rule =
-			&config->monitor_rules[config->monitor_rules_count];
-		memset(rule, 0, sizeof(ConfigMonitorRule));
-
-		// Set default values (sentinels meaning "not set by this rule", so partial
-		// rules merge cleanly with other matching rules)
-		rule->name = NULL;
-		rule->make = NULL;
-		rule->model = NULL;
-		rule->serial = NULL;
-		rule->rr = -1;
-		rule->scale = 0.0f;
-		rule->x = INT32_MAX;
-		rule->y = INT32_MAX;
-		rule->width = -1;
-		rule->height = -1;
-		rule->refresh = 0.0f;
-		rule->vrr = -1;
-		rule->custom = -1;
-		rule->hdr = -1;
-		rule->disable = -1;
-		rule->bitdepth = -1;
-		rule->hdr_max_luminance = -1.0f;
-		rule->hdr_min_luminance = -1.0f;
-		rule->hdr_max_fall = -1.0f;
-		rule->icc_profile = NULL;
-
-		bool parse_error = false;
-		char *token = strtok(value, ",");
-		while (token != NULL) {
-			char *colon = strchr(token, ':');
-			if (colon != NULL) {
-				*colon = '\0';
-				char *key = token;
-				char *val = colon + 1;
-
-				trim_whitespace(key);
-				trim_whitespace(val);
-
-				if (strcmp(key, "name") == 0) {
-					rule->name = strdup(val);
-				} else if (strcmp(key, "make") == 0) {
-					rule->make = strdup(val);
-				} else if (strcmp(key, "model") == 0) {
-					rule->model = strdup(val);
-				} else if (strcmp(key, "serial") == 0) {
-					rule->serial = strdup(val);
-				} else if (strcmp(key, "rr") == 0) {
-					rule->rr = CLAMP_INT(atoi(val), 0, 7);
-				} else if (strcmp(key, "scale") == 0) {
-					rule->scale = CLAMP_FLOAT(atof(val), 0.001f, 1000.0f);
-				} else if (strcmp(key, "x") == 0) {
-					rule->x = atoi(val);
-				} else if (strcmp(key, "y") == 0) {
-					rule->y = atoi(val);
-				} else if (strcmp(key, "width") == 0) {
-					rule->width = CLAMP_INT(atoi(val), 1, INT32_MAX);
-				} else if (strcmp(key, "height") == 0) {
-					rule->height = CLAMP_INT(atoi(val), 1, INT32_MAX);
-				} else if (strcmp(key, "refresh") == 0) {
-					rule->refresh = CLAMP_FLOAT(atof(val), 0.001f, 1000.0f);
-				} else if (strcmp(key, "vrr") == 0) {
-					rule->vrr = CLAMP_INT(atoi(val), 0, 1);
-				} else if (strcmp(key, "custom") == 0) {
-					rule->custom = CLAMP_INT(atoi(val), 0, 1);
-				} else if (strcmp(key, "hdr") == 0) {
-					rule->hdr = CLAMP_INT(atoi(val), 0, 1);
-				} else if (strcmp(key, "disable") == 0) {
-					rule->disable = CLAMP_INT(atoi(val), 0, 1);
-				} else if (strcmp(key, "icc_profile") == 0) {
-					rule->icc_profile = strdup(val);
-				} else if (strcmp(key, "hdr_max_luminance") == 0) {
-					rule->hdr_max_luminance =
-						CLAMP_FLOAT(atof(val), 0.0f, 10000.0f);
-				} else if (strcmp(key, "hdr_min_luminance") == 0) {
-					rule->hdr_min_luminance =
-						CLAMP_FLOAT(atof(val), 0.0f, 100.0f);
-				} else if (strcmp(key, "hdr_max_fall") == 0) {
-					rule->hdr_max_fall =
-						CLAMP_FLOAT(atof(val), 0.0f, 10000.0f);
-				} else if (strcmp(key, "bitdepth") == 0) {
-					rule->bitdepth = atoi(val);
-					if (rule->bitdepth != 8 && rule->bitdepth != 10) {
-						fprintf(stderr,
-								"\033[1m\033[31m[ERROR]:\033[33m monitor rule "
-								"bitdepth must be 8 or 10\n");
-						rule->bitdepth = -1;
-						parse_error = true;
-					}
-				} else {
-					fprintf(stderr,
-							"\033[1m\033[31m[ERROR]:\033[33m Unknown "
-							"monitor rule "
-							"option:\033[1m\033[31m %s\n",
-							key);
-					parse_error = true;
-				}
-			}
-			token = strtok(NULL, ",");
-		}
-
-		if (!rule->name && !rule->make && !rule->model && !rule->serial) {
-			fprintf(stderr, "\033[1m\033[31m[ERROR]:\033[33m Monitor rule "
-							"must have at least one of the following "
-							"options: name, make, model, serial\n");
-			return false;
-		}
-
-		config->monitor_rules_count++;
-		return !parse_error;
+		return monitor_rule_legacy(&config->monitor_rules,
+			&config->monitor_rules_count, value);
 	} else if (strcmp(key, "tagrule") == 0) {
 		config->tag_rules =
 			realloc(config->tag_rules,
@@ -3430,14 +3295,6 @@ bool parse_config_line(Config *config, const char *line) {
 	return parse_option(config, (char *)key, value);
 }
 
-/* A KDL boolean maps to the legacy "1"/"0" the option parsers expect (they
- * use atoi); everything else passes through as its decoded string. */
-static const char *kdl_legacy_value(const KdlEntry *e) {
-	if (e->type == KDL_BOOL)
-		return strcmp(e->value, "true") == 0 ? "1" : "0";
-	return e->value;
-}
-
 /* ------------------------------------------------------------------ *
  * Niri-style nested KDL schema.
  *
@@ -3448,8 +3305,8 @@ static const char *kdl_legacy_value(const KdlEntry *e) {
  * kdl_key_map to its canonical option key, then handed to parse_option().
  * Leaves with no mapping fall back to their own name as the key, so the long
  * tail of options works without an explicit entry. Structural sections
- * (binds, mouse-binds, window-rule, tag, output, environment, spawn-*) have
- * dedicated handlers that rebuild the value the setters expect.
+ * have dedicated handlers. Output blocks pass decoded fields directly
+ * to the monitor rule schema.
  * ------------------------------------------------------------------ */
 
 /* nice nested path -> canonical option key */
@@ -3882,36 +3739,6 @@ static bool kdl_tag(Config *config, KdlNode *node) {
 	return ok;
 }
 
-/* output "DP-1" { hdr; bit-depth 10; icc-profile "..." } -> monitorrule= */
-static const struct {
-	const char *nice;
-	const char *key;
-} kdl_output_map[] = {
-	{"bit-depth", "bitdepth"}, {"icc-profile", "icc_profile"},
-	{"max-luminance", "hdr_max_luminance"},
-	{"min-luminance", "hdr_min_luminance"}, {"max-fall", "hdr_max_fall"},
-};
-static const char *kdl_output_key(const char *nice) {
-	for (size_t i = 0; i < LENGTH(kdl_output_map); i++)
-		if (strcmp(kdl_output_map[i].nice, nice) == 0)
-			return kdl_output_map[i].key;
-	return nice;
-}
-static bool kdl_output(Config *config, KdlNode *node) {
-	char value[1024];
-	/* the arg is the output name; anchor it as a regex like the legacy form */
-	int32_t vn = snprintf(value, sizeof(value), "name:^%s$",
-						  node->n_args ? kdl_legacy_value(&node->args[0]) : "");
-	for (size_t i = 0; i < node->n_children && (size_t)vn < sizeof(value);
-		 i++) {
-		KdlNode *ch = &node->children[i];
-		vn += snprintf(value + vn, sizeof(value) - vn, ",%s:%s",
-					   kdl_output_key(ch->name),
-					   ch->n_args ? kdl_legacy_value(&ch->args[0]) : "1");
-	}
-	return parse_option(config, "monitorrule", value);
-}
-
 /* environment { NAME "value"; ... } -> env=NAME,value */
 static bool kdl_environment(Config *config, KdlNode *node) {
 	bool ok = true;
@@ -4014,8 +3841,16 @@ static bool parse_kdl_node_inner(Config *config, KdlNode *node) {
 		return kdl_window_rule(config, node);
 	if (!strcmp(n, "tag"))
 		return kdl_tag(config, node);
-	if (!strcmp(n, "output"))
-		return kdl_output(config, node);
+	if (!strcmp(n, "monitorrule")) {
+		config_source_note(n);
+		return monitor_rule_leaf(&config->monitor_rules,
+			&config->monitor_rules_count, node);
+	}
+	if (!strcmp(n, "output")) {
+		config_source_note("monitorrule");
+		return monitor_rule_output(&config->monitor_rules,
+			&config->monitor_rules_count, node);
+	}
 	if (!strcmp(n, "environment"))
 		return kdl_environment(config, node);
 	if (!strcmp(n, "spawn-at-startup") || !strcmp(n, "spawn")) {
@@ -4384,16 +4219,8 @@ void free_config(void) {
 
 	// Free monitor_rules
 	if (config.monitor_rules) {
-		for (int32_t i = 0; i < config.monitor_rules_count; i++) {
-			if (config.monitor_rules[i].name)
-				free((void *)config.monitor_rules[i].name);
-			if (config.monitor_rules[i].make)
-				free((void *)config.monitor_rules[i].make);
-			if (config.monitor_rules[i].model)
-				free((void *)config.monitor_rules[i].model);
-			if (config.monitor_rules[i].serial)
-				free((void *)config.monitor_rules[i].serial);
-		}
+		for (int32_t i = 0; i < config.monitor_rules_count; i++)
+			monitor_rule_finish(&config.monitor_rules[i]);
 		free(config.monitor_rules);
 		config.monitor_rules = NULL;
 		config.monitor_rules_count = 0;

@@ -6462,59 +6462,14 @@ bool monitor_merge_rules(Monitor *m, ConfigMonitorRule *out) {
 	int32_t ji;
 	bool matched = false;
 
-	memset(out, 0, sizeof(*out));
-	out->x = out->y = INT32_MAX;
-	out->width = out->height = -1;
-	out->refresh = 0.0f;
-	out->scale = 0.0f;
-	out->rr = -1;
-	out->vrr = -1;
-	out->custom = -1;
-	out->hdr = -1;
-	out->disable = -1;
-	out->bitdepth = -1;
-	out->hdr_max_luminance = -1.0f;
-	out->hdr_min_luminance = -1.0f;
-	out->hdr_max_fall = -1.0f;
-	out->icc_profile = NULL;
+	*out = monitor_rule_defaults();
 
 	for (ji = 0; ji < config.monitor_rules_count; ji++) {
 		r = &config.monitor_rules[ji];
 		if (!monitor_matches_rule(m, r))
 			continue;
 		matched = true;
-		if (r->width > 0)
-			out->width = r->width;
-		if (r->height > 0)
-			out->height = r->height;
-		if (r->refresh > 0)
-			out->refresh = r->refresh;
-		if (r->x != INT32_MAX)
-			out->x = r->x;
-		if (r->y != INT32_MAX)
-			out->y = r->y;
-		if (r->scale > 0)
-			out->scale = r->scale;
-		if (r->rr >= 0)
-			out->rr = r->rr;
-		if (r->vrr >= 0)
-			out->vrr = r->vrr;
-		if (r->custom >= 0)
-			out->custom = r->custom;
-		if (r->hdr >= 0)
-			out->hdr = r->hdr;
-		if (r->disable >= 0)
-			out->disable = r->disable;
-		if (r->bitdepth >= 0)
-			out->bitdepth = r->bitdepth;
-		if (r->hdr_max_luminance >= 0)
-			out->hdr_max_luminance = r->hdr_max_luminance;
-		if (r->hdr_min_luminance >= 0)
-			out->hdr_min_luminance = r->hdr_min_luminance;
-		if (r->hdr_max_fall >= 0)
-			out->hdr_max_fall = r->hdr_max_fall;
-		if (r->icc_profile)
-			out->icc_profile = r->icc_profile;
+		monitor_rule_merge(out, r);
 	}
 	return matched;
 }
