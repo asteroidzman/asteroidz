@@ -204,11 +204,11 @@ static bool az_avk_encode_hdr_still(struct wlr_buffer *frame, Monitor *m,
  */
 static void az_avk_record_note_present(struct az_avk_output *out,
 		uint64_t when_ns) {
-	if (out == NULL || !out->recording || !out->rec_present_pending) {
+	if (out == NULL || !out->recording.active || !out->recording.present_pending) {
 		return;
 	}
-	out->rec_present_pending = false;
-	out->rec_present_ns = when_ns;
+	out->recording.present_pending = false;
+	out->recording.present_ns = when_ns;
 }
 
 /* Open a recording on one output. Returns false with a reason logged. */
@@ -227,7 +227,8 @@ static bool az_avk_record_open(Monitor *m, const char *path,
 		return false;
 	}
 	struct az_avk_output *out = m->avk;
-	if (out->recording) {
+	struct az_recording *rec = &out->recording;
+	if (rec->active) {
 		wlr_log(WLR_ERROR, "record: %s is already recording",
 			m->wlr_output->name);
 		return false;
@@ -268,32 +269,27 @@ static bool az_avk_record_open(Monitor *m, const char *path,
 		rec_w = region->width; rec_h = region->height;
 		rec_x = region->x; rec_y = region->y;
 	}
-	out->rec_src_x = rec_x;
-	out->rec_src_y = rec_y;
+	*rec = (struct az_recording){0};
+	rec->src_x = rec_x;
+	rec->src_y = rec_y;
 
-	out->rec_encoder = avk_encoder_create(r->dev, (uint32_t)rec_w,
+	rec->encoder = avk_encoder_create(r->dev, (uint32_t)rec_w,
 		(uint32_t)rec_h, enc_colour, &mastering);
-	if (out->rec_encoder == NULL) {
+	if (rec->encoder == NULL) {
 		wlr_log(WLR_ERROR, "record: no encoder for %s", m->wlr_output->name);
 		return false;
 	}
 	/* Not milliseconds: at 144Hz a millisecond is 14% of a frame interval, so
 	 * a ms timescale rounds away most of the presentation timing this recorder
 	 * goes to the trouble of measuring. See AVK_MP4_TIMESCALE. */
-	out->rec_mp4 = avk_mp4_open(path, out->rec_encoder->width,
-		out->rec_encoder->height, AVK_MP4_TIMESCALE, &colour);
-	if (out->rec_mp4 == NULL) {
-		avk_encoder_destroy(out->rec_encoder);
-		out->rec_encoder = NULL;
+	rec->mp4 = avk_mp4_open(path, rec->encoder->width,
+		rec->encoder->height, AVK_MP4_TIMESCALE, &colour);
+	if (rec->mp4 == NULL) {
+		avk_encoder_destroy(rec->encoder);
+		rec->encoder = NULL;
 		return false;
 	}
-	avk_encoder_reset_sequence(out->rec_encoder);
-	out->rec_src_format = VK_FORMAT_UNDEFINED;
-	out->rec_frames = 0;
-	out->rec_dropped = 0;
-	out->rec_skipped = 0;
-	out->rec_ui_skipped = 0;
-	out->rec_last_ns = 0;
+	avk_encoder_reset_sequence(rec->encoder);
 	/* 30 by default: comfortably inside what a 4K encode can sustain, and a
 	 * rate anything plays. AZ_RECORD_FPS moves it for a smaller output or a
 	 * faster panel. */
@@ -305,15 +301,8 @@ static bool az_avk_record_open(Monitor *m, const char *path,
 			fps = v;
 		}
 	}
-	out->rec_interval_ns = 1000000000 / fps;
-	out->rec_next_ns = 0;
-	out->rec_collect_ns = 0;
-	out->rec_wait_ns = 0;
-	out->rec_convert_ns = 0;
-	out->rec_encode_ns = 0;
-	out->rec_write_ns = 0;
-	out->rec_worst_ns = 0;
-	out->recording = true;
+	rec->interval_ns = 1000000000 / fps;
+	rec->active = true;
 	wlr_log(WLR_INFO, "record: %s -> %s (%dx%d+%d+%d of %dx%d)",
 		m->wlr_output->name, path, rec_w, rec_h, rec_x, rec_y,
 		att.width, att.height);
@@ -323,58 +312,43 @@ static bool az_avk_record_open(Monitor *m, const char *path,
 /* Close it. A recording with no frames is removed rather than left as a file
  * that opens to nothing. */
 static bool az_avk_record_close(Monitor *m) {
-	if (m == NULL || m->avk == NULL || !m->avk->recording) {
+	if (m == NULL || m->avk == NULL || !m->avk->recording.active) {
 		return false;
 	}
-	struct az_avk_output *out = m->avk;
-	out->recording = false;
-	/* One picture is always in flight -- take it, or the recording is a frame
-	 * short and the last thing on screen is missing from it. */
-	void *tail = NULL;
-	size_t tail_len = 0;
-	if (out->rec_encoder != NULL
-			&& avk_encoder_drain(out->rec_encoder, &tail, &tail_len)
-			&& out->rec_mp4 != NULL) {
-		if (avk_mp4_add_sample(out->rec_mp4, tail, tail_len,
-				AVK_MP4_TIMESCALE / 30)) {
-			out->rec_frames++;
-		}
-		free(tail);
-	}
-
-	bool ok = false;
-	if (out->rec_frames == 0) {
+	struct az_recording *rec = &m->avk->recording;
+	bool ok = az_recording_finish(rec);
+	if (rec->frames == 0) {
 		wlr_log(WLR_ERROR, "record: %s captured no frames; discarding",
 			m->wlr_output->name);
-		avk_mp4_abort(out->rec_mp4);
 	} else {
-		ok = avk_mp4_close(out->rec_mp4);
+		if (!ok)
+			wlr_log(WLR_ERROR, "record: incomplete file on %s", m->wlr_output->name);
 		wlr_log(WLR_INFO, "record: %s stopped, %llu frames, %llu dropped",
-			m->wlr_output->name, (unsigned long long)out->rec_frames,
-			(unsigned long long)out->rec_dropped);
+			m->wlr_output->name, (unsigned long long)rec->frames,
+			(unsigned long long)rec->dropped);
 		/*
 		 * THE MEASUREMENT. Per frame and split, against the output's own
 		 * budget -- a total says recording is expensive and this says which
 		 * part of it to fix.
 		 */
-		double n = (double)out->rec_frames;
+		double n = (double)rec->frames;
 		double budget = m->wlr_output->refresh > 0
 			? 1000000.0 / (double)m->wlr_output->refresh : 0.0;
 		wlr_log(WLR_INFO, "record: per captured frame: wait %.2fms convert "
 			"%.2fms submit %.2fms collect %.2fms write %.2fms = %.2fms "
 			"(worst %.2fms, budget %.2fms, %llu frames skipped by the rate "
 			"cap)",
-			out->rec_wait_ns / n / 1e6, out->rec_convert_ns / n / 1e6,
-			out->rec_encode_ns / n / 1e6, out->rec_collect_ns / n / 1e6,
-			out->rec_write_ns / n / 1e6,
-			(out->rec_wait_ns + out->rec_convert_ns + out->rec_encode_ns
-				+ out->rec_collect_ns + out->rec_write_ns) / n / 1e6,
-			out->rec_worst_ns / 1e6, budget,
-			(unsigned long long)out->rec_skipped);
+			rec->wait_ns / n / 1e6, rec->convert_ns / n / 1e6,
+			rec->encode_ns / n / 1e6, rec->collect_ns / n / 1e6,
+			rec->write_ns / n / 1e6,
+			(rec->wait_ns + rec->convert_ns + rec->encode_ns
+				+ rec->collect_ns + rec->write_ns) / n / 1e6,
+			rec->worst_ns / 1e6, budget,
+			(unsigned long long)rec->skipped);
 		/* Always, including the zero: the exclusion is a property worth being
 		 * able to read off a recording rather than infer from its absence. */
 		wlr_log(WLR_INFO, "record: %llu frames excluded while the capture UI "
-			"owned %s", (unsigned long long)out->rec_ui_skipped,
+			"owned %s", (unsigned long long)rec->ui_skipped,
 			m->wlr_output->name);
 		/*
 		 * M14/D9 asks for every frame stamped with its presentation time.
@@ -387,14 +361,11 @@ static bool az_avk_record_close(Monitor *m) {
 		wlr_log(WLR_INFO,
 			"record: %llu of %llu samples timed from presentation "
 			"(%llu fell back to readback)",
-			(unsigned long long)(out->rec_frames > out->rec_present_missing
-				? out->rec_frames - out->rec_present_missing : 0),
-			(unsigned long long)out->rec_frames,
-			(unsigned long long)out->rec_present_missing);
+			(unsigned long long)(rec->frames > rec->present_missing
+				? rec->frames - rec->present_missing : 0),
+			(unsigned long long)rec->frames,
+			(unsigned long long)rec->present_missing);
 	}
-	out->rec_mp4 = NULL;
-	avk_encoder_destroy(out->rec_encoder);
-	out->rec_encoder = NULL;
 	return ok;
 }
 
@@ -427,12 +398,13 @@ static bool az_capture_ui_owns_output(const Monitor *m) {
 
 static void az_avk_record_frame(struct az_avk_output *out, Monitor *m,
 		struct avk_image *target, uint64_t timeline) {
-	if (!out->recording || out->rec_encoder == NULL || out->rec_mp4 == NULL
+	struct az_recording *rec = &out->recording;
+	if (!rec->active || rec->encoder == NULL || rec->mp4 == NULL
 			|| timeline == 0) {
 		return;
 	}
 	if (az_capture_ui_owns_output(m)) {
-		out->rec_ui_skipped++;
+		rec->ui_skipped++;
 		return;
 	}
 	struct avk_renderer *r = &out->slot->renderer;
@@ -441,7 +413,7 @@ static void az_avk_record_frame(struct az_avk_output *out, Monitor *m,
 	int64_t t_begin = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 
 	if (!avk_device_timeline_wait(r->dev, timeline, 2000000000ULL)) {
-		out->rec_dropped++;
+		rec->dropped++;
 		return;
 	}
 	/*
@@ -454,57 +426,57 @@ static void az_avk_record_frame(struct az_avk_output *out, Monitor *m,
 	 * sRGB. Dropping and counting is what a caller can see; re-labelling is
 	 * not.
 	 */
-	if (out->rec_src_format == VK_FORMAT_UNDEFINED) {
+	if (rec->src_format == VK_FORMAT_UNDEFINED) {
 		/* Latched even when it is a format the encoder cannot take, so the
 		 * complaint is made once rather than once per frame; every picture
 		 * after it is refused by the encoder and counted as a drop, and
 		 * record_stop reports a recording that captured nothing. */
-		out->rec_src_format = target->format;
+		rec->src_format = target->format;
 		if (!avk_encode_source_supported(target->format)) {
 			wlr_log(WLR_ERROR, "record: %s composites in format %d, which "
 				"the encoder does not take", m->wlr_output->name,
 				(int)target->format);
 		}
-	} else if (target->format != out->rec_src_format) {
-		out->rec_dropped++;
+	} else if (target->format != rec->src_format) {
+		rec->dropped++;
 		return;
 	}
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	int64_t t_waited = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-	out->rec_wait_ns += t_waited - t_begin;
+	rec->wait_ns += t_waited - t_begin;
 	int64_t now = t_waited;
 
 	/* Below the target rate this frame is simply not captured, which is a
 	 * recording at 30fps of a desktop running at 144 rather than a recording
 	 * that stutters trying to be both. */
-	if (now < out->rec_next_ns) {
-		out->rec_skipped++;
+	if (now < rec->next_ns) {
+		rec->skipped++;
 		return;
 	}
-	out->rec_next_ns = now + out->rec_interval_ns;
+	rec->next_ns = now + rec->interval_ns;
 
 	/* Consume the slot BEFORE arming it: the packet about to come back belongs
 	 * to the previous capture, and this frame's own presentation is still in
 	 * the future. Arming first would stamp a sample with the presentation of a
 	 * frame that had not happened yet. */
-	uint64_t stamp = out->rec_present_ns;
-	out->rec_present_ns = 0;
-	out->rec_present_pending = true;
+	uint64_t stamp = rec->present_ns;
+	rec->present_ns = 0;
+	rec->present_pending = true;
 
 	void *pkt = NULL;
 	size_t pkt_len = 0;
-	if (!avk_encoder_encode_frame(out->rec_encoder, target->image,
-			target->layout, target->format, out->rec_src_x, out->rec_src_y,
+	if (!avk_encoder_encode_frame(rec->encoder, target->image,
+			target->layout, target->format, rec->src_x, rec->src_y,
 			false, &pkt, &pkt_len)) {
-		out->rec_dropped++;
+		rec->dropped++;
 		return;
 	}
-	out->rec_collect_ns += out->rec_encoder->last_collect_ns;
+	rec->collect_ns += rec->encoder->last_collect_ns;
 	if (pkt == NULL) {
 		/* The first capture of a recording submits and has nothing to hand
 		 * back yet. Not a drop: the picture is in flight. */
-		out->rec_convert_ns += out->rec_encoder->last_convert_ns;
-		out->rec_encode_ns += out->rec_encoder->last_encode_ns;
+		rec->convert_ns += rec->encoder->last_convert_ns;
+		rec->encode_ns += rec->encoder->last_encode_ns;
 		return;
 	}
 
@@ -519,7 +491,7 @@ static void az_avk_record_frame(struct az_avk_output *out, Monitor *m,
 	bool presented = stamp != 0;
 	if (!presented) {
 		stamp = (uint64_t)now;
-		out->rec_present_missing++;
+		rec->present_missing++;
 	}
 
 	uint32_t duration = AVK_MP4_TIMESCALE / 30;
@@ -527,9 +499,9 @@ static void az_avk_record_frame(struct az_avk_output *out, Monitor *m,
 	 * presentation instant are not on a common timeline, and subtracting them
 	 * produces a plausible-looking number that is wrong -- so a change of
 	 * origin restarts from the refresh guess instead. */
-	if (out->rec_last_stamp_ns != 0
-			&& out->rec_last_stamp_presented == presented) {
-		int64_t delta = (int64_t)stamp - (int64_t)out->rec_last_stamp_ns;
+	if (rec->last_stamp_ns != 0
+			&& rec->last_stamp_presented == presented) {
+		int64_t delta = (int64_t)stamp - (int64_t)rec->last_stamp_ns;
 		if (delta < 1000000) {
 			delta = 1000000;          /* a millisecond floor: 0 stalls a player */
 		}
@@ -544,26 +516,26 @@ static void az_avk_record_frame(struct az_avk_output *out, Monitor *m,
 		duration = (uint32_t)(1000ull * AVK_MP4_TIMESCALE
 			/ (uint32_t)m->wlr_output->refresh);
 	}
-	out->rec_last_stamp_ns = stamp;
-	out->rec_last_stamp_presented = presented;
-	out->rec_last_ns = now;
+	rec->last_stamp_ns = stamp;
+	rec->last_stamp_presented = presented;
+	rec->last_ns = now;
 
-	out->rec_convert_ns += out->rec_encoder->last_convert_ns;
-	out->rec_encode_ns += out->rec_encoder->last_encode_ns;
+	rec->convert_ns += rec->encoder->last_convert_ns;
+	rec->encode_ns += rec->encoder->last_encode_ns;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	int64_t t_write = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-	if (!avk_mp4_add_sample(out->rec_mp4, pkt, pkt_len, duration)) {
-		out->rec_dropped++;
+	if (!avk_mp4_add_sample(rec->mp4, pkt, pkt_len, duration)) {
+		rec->dropped++;
 	} else {
-		out->rec_frames++;
+		rec->frames++;
 	}
 	free(pkt);
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	int64_t t_end = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-	out->rec_write_ns += t_end - t_write;
-	if (t_end - t_begin > out->rec_worst_ns) {
-		out->rec_worst_ns = t_end - t_begin;
+	rec->write_ns += t_end - t_write;
+	if (t_end - t_begin > rec->worst_ns) {
+		rec->worst_ns = t_end - t_begin;
 	}
 }
 

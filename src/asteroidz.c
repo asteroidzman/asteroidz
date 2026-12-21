@@ -2972,7 +2972,7 @@ static int32_t record_stop(const Arg *arg) {
 	 * recording runs, and a stop that missed it would leave a file nothing
 	 * closes. */
 	wl_list_for_each(m, &mons, link) {
-		if (m->avk != NULL && m->avk->recording) {
+		if (m->avk != NULL && m->avk->recording.active) {
 			az_avk_record_close(m);
 			stopped++;
 		}
@@ -2995,7 +2995,7 @@ static int32_t record_stop(const Arg *arg) {
  * disagreeing about it. Returns true when a recording is running afterwards.
  */
 static bool capture_output_recording(const Monitor *m) {
-	return m != NULL && m->avk != NULL && m->avk->recording;
+	return m != NULL && m->avk != NULL && m->avk->recording.active;
 }
 
 /* The one place a recording is opened. Both the dispatch and the overlay come

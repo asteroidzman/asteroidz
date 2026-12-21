@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #include "render/vulkan/encode/avk_heif.h"
-#include "render/vulkan/encode/avk_mp4.h"
+#include "render/az_recording.h"
 
 #define HEIF_LEN 463
 #define HEIF_HASH 0x9bdc9e47c2460009ull
@@ -90,6 +90,56 @@ static size_t split(size_t at[4]) {
 	return n;
 }
 
+/* Simulate the encoder's one-picture delay. The MP4 writer is real. */
+static size_t delayed_len;
+static int destroyed;
+
+bool avk_encoder_drain(struct avk_encoder *enc, void **data, size_t *len) {
+	assert(enc->submitted);
+	enc->submitted = false;
+	if (!delayed_len)
+		return false;
+	*data = malloc(delayed_len);
+	assert(*data);
+	memcpy(*data, stream, delayed_len);
+	*len = delayed_len;
+	return true;
+}
+
+void avk_encoder_destroy(struct avk_encoder *enc) {
+	assert(enc && !enc->submitted);
+	destroyed++;
+}
+
+static void check_finish(const char *path, size_t first_len) {
+	struct avk_encoder enc = {0};
+	struct az_recording rec = {.active = true, .encoder = &enc};
+	rec.mp4 = avk_mp4_open(path, 64, 64, AVK_MP4_TIMESCALE, &colour);
+	assert(rec.mp4);
+	assert(!az_recording_finish(&rec));
+	assert(access(path, F_OK) != 0);
+
+	/* A failed drain must still index pictures already written. */
+	rec = (struct az_recording){.active = true, .encoder = &enc};
+	rec.mp4 = avk_mp4_open(path, 64, 64, AVK_MP4_TIMESCALE, &colour);
+	assert(avk_mp4_add_sample(rec.mp4, stream, first_len, AVK_MP4_TIMESCALE / 30));
+	rec.frames = 1;
+	enc.submitted = true;
+	assert(!az_recording_finish(&rec));
+	assert(rec.dropped == 1 && access(path, F_OK) == 0);
+	assert(unlink(path) == 0);
+
+	/* The only picture is still in the encoder at stop or hot-unplug. */
+	rec = (struct az_recording){.active = true, .encoder = &enc};
+	rec.mp4 = avk_mp4_open(path, 64, 64, AVK_MP4_TIMESCALE, &colour);
+	enc.submitted = true;
+	delayed_len = first_len;
+	assert(az_recording_finish(&rec));
+	assert(rec.frames == 1 && !rec.active && !rec.encoder && !rec.mp4);
+	assert(!az_recording_finish(&rec) && destroyed == 3);
+	assert(access(path, F_OK) == 0);
+}
+
 int main(int argc, char **argv) {
 	size_t at[4];
 	assert(split(at) == 3);
@@ -131,6 +181,14 @@ int main(int argc, char **argv) {
 		fclose(f);
 	}
 	unlink(path);
+	check_finish(path, at[1]);
+	if (argc > 1) {
+		char out[512];
+		snprintf(out, sizeof(out), "%s/one.mp4", argv[1]);
+		assert(rename(path, out) == 0);
+	} else {
+		unlink(path);
+	}
 	free(heif);
 
 	fprintf(stderr, "heif %zu bytes %016llx, mp4 %zu bytes %016llx\n", heif_len,
