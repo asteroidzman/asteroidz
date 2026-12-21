@@ -179,12 +179,11 @@ struct az_present_result {
 
 /* The commit every presentation makes. A synced retry is over once a synced
  * flip lands, whichever presentation made it. */
-static bool az_present_commit(Monitor *m, struct wlr_output_state *state) {
+static bool az_present_commit(Monitor *m, struct wlr_output_state *state,
+		bool torn_path) {
 	bool landed = az_output_commit_frame(m, state);
-	if (landed && !state->tearing_page_flip && m->pres.tear_retry_synced) {
+	if (az_retry_complete(&m->pres.retry, torn_path, state->tearing_page_flip, landed))
 		m->pres.tear_busy_synced++;
-		m->pres.tear_retry_synced = false;
-	}
 	return landed;
 }
 
@@ -200,7 +199,7 @@ static void az_present_capture(Monitor *m) {
 	if (az_output_build_frame(m, &state)) {
 		if (state.buffer)
 			captured = wlr_buffer_lock(state.buffer);
-		if (!az_present_commit(m, &state)) {
+		if (!az_present_commit(m, &state, false)) {
 			wlr_log(WLR_ERROR,
 					"screenshot_ui: failed to commit capture frame on %s",
 					m->wlr_output->name);
@@ -257,7 +256,7 @@ static void az_present_color_change(Monitor *m) {
 	mon_state_apply_color(m, &state);
 	mon_derive_color_state(m, &state);
 	if (az_output_build_frame(m, &state)) {
-		if (!az_present_commit(m, &state)) {
+		if (!az_present_commit(m, &state, false)) {
 			wlr_log(WLR_ERROR,
 					"HDR pending-change commit failed on %s, retraining",
 					m->wlr_output->name);
@@ -395,12 +394,12 @@ static void az_present_scene(Monitor *m, bool torn,
 		struct az_present_result *out) {
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
+	state.tearing_page_flip = az_request_torn(&m->pres.retry, torn);
 	if (torn) {
 		/* After rejection, build a NEW state on the next frame and request a
 		 * regular flip. Adaptive sync is unchanged. Never replay the failed
 		 * state. */
-		state.tearing_page_flip = !m->pres.tear_retry_synced;
-		if (m->pres.tear_retry_synced)
+		if (!state.tearing_page_flip)
 			m->pres.tear_backoff++;
 	} else {
 		out->needed = true;
@@ -429,7 +428,7 @@ static void az_present_scene(Monitor *m, bool torn,
 	 * ever made that synced flip -- so the output composited every torn frame
 	 * for good. Retry this frame synced; the ones after it tear from the
 	 * client's own buffer. */
-	if (!scanned_out && sv == AZ_SCANOUT_KMS_REFUSED && state.tearing_page_flip) {
+	if (az_retry_scanout_synced(state.tearing_page_flip, sv)) {
 		state.tearing_page_flip = false;
 		scanned_out = az_scanout_try(m, &state, &sv, &release);
 		if (!scanned_out)
@@ -440,10 +439,8 @@ static void az_present_scene(Monitor *m, bool torn,
 	/* TORN, 2 of 3: a torn scanout of a buffer already on the plane shows
 	 * nothing new; skip it rather than flip it again. */
 	Client *candidate = torn && scanned_out ? mon_hdr_scanout_candidate(m) : NULL;
-	if (candidate != NULL && !m->pres.tear_retry_synced &&
-			!m->scene_output->gamma_lut_changed &&
-			candidate->id == m->pres.tear_last_client &&
-			candidate->commit_count == m->pres.tear_last_commit) {
+	if (candidate && az_skip_scanout(&m->pres.retry,
+			m->scene_output->gamma_lut_changed, candidate->id, candidate->commit_count)) {
 		m->pres.tear_unchanged++;
 		wlr_output_state_finish(&state);
 		return;
@@ -498,11 +495,10 @@ static void az_present_scene(Monitor *m, bool torn,
 			(uint64_t)cc.tv_sec * 1000000000ull + (uint64_t)cc.tv_nsec;
 	}
 
-	bool landed = az_present_commit(m, &state);
+	bool landed = az_present_commit(m, &state, torn);
 	if (!landed) {
 		if (torn) {
 			m->pres.tear_dropped++;
-			m->pres.tear_retry_synced = true;
 			if (az_log_decade(m->pres.tear_dropped))
 				wlr_log(WLR_ERROR, "tearing: commit rejected on %s; retrying "
 					"a fresh frame without tearing (%" PRIu64 " rejected)",
@@ -524,8 +520,7 @@ static void az_present_scene(Monitor *m, bool torn,
 			 * as "the fast path is working" while the screen stutters. */
 			m->pres.scanout_frames++;
 			if (candidate != NULL) {
-				m->pres.tear_last_client = candidate->id;
-				m->pres.tear_last_commit = candidate->commit_count;
+				az_scanout_landed(&m->pres.retry, candidate->id, candidate->commit_count);
 			}
 			/* Only when it landed: a release registered for a commit that
 			 * failed frees a buffer the display never took. */

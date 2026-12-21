@@ -41,7 +41,7 @@ A presentation whose flip waits for vblank.
 _Avoid_: vsynced, normal
 
 **Synced retry**:
-A torn presentation that the display refused, presented again as synced.
+A **Synced** presentation attempted after the display refuses a **Torn** flip. A refused **Scanout** test allows another attempt in the same frame. A refused commit requires a fresh frame.
 _Avoid_: fallback, tear retry
 
 ## Window state

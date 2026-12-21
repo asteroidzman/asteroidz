@@ -47,6 +47,9 @@ test('capture-container', executable('test-capture-container',
 test('window-state', executable('test-window-state',
   'tests/window-state.c', include_directories : include_directories('src'),
   c_args : ['-UNDEBUG']))
+test('synced-retry', executable('test-synced-retry',
+  'tests/synced-retry.c', include_directories : include_directories('src'),
+  c_args : ['-UNDEBUG']))
 test('scanout-verdict', executable('test-scanout-verdict',
   'tests/scanout-verdict.c', include_directories : include_directories('src'),
   c_args : ['-UNDEBUG']))

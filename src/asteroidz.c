@@ -137,6 +137,7 @@
 #include "draw/text-node.h"
 #include "draw/ufo-node.h"
 #include "present/az_presenter.h"
+#include "render/az_synced_retry.h"
 #include "client/window_state.h"
 
 /* macros */
@@ -1021,7 +1022,7 @@ struct az_output_presentation {
 	uint64_t tear_busy_synced;
 	uint64_t tear_dropped;
 	/* Retry a rejected torn flip with a fresh regular-flip state. */
-	bool tear_retry_synced;
+	struct az_synced_retry retry;
 	uint64_t tear_backoff;
 	/*
 	 * THE LAST CLIENT COMMIT THIS OUTPUT TORE TO, and how many flips were
@@ -1030,8 +1031,6 @@ struct az_output_presentation {
 	 * damage az_present_scene() clears, so any one of the other two holds it
 	 * true and the flip repeats with the same buffer already on the plane.
 	 */
-	uint64_t tear_last_commit;
-	uint32_t tear_last_client;
 	uint64_t tear_unchanged;
 	/*
 	 * CADENCE, FROM PRESENTATION RATHER THAN FROM GPU TIMING.
