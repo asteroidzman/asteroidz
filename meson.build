@@ -59,6 +59,10 @@ wayland_server_dep = dependency('wayland-server',version: '>=1.23.1')
 # it got 116 files in and then failed with a struct-member error, which is a poor
 # way to learn a version requirement. Caught at configure time now.
 wlroots_dep = dependency('wlroots-0.20',version: '>=0.20.2')
+test('cursor-theme', executable('test-cursor-theme',
+  'tests/cursor-theme.c', include_directories : include_directories('src'),
+  dependencies : [wlroots_dep, wayland_server_dep, avk_pixman_dep, libm],
+  c_args : ['-UNDEBUG', '-DWLR_USE_UNSTABLE', '-Wno-unused-function']))
 xkbcommon_dep = dependency('xkbcommon')
 test('bind-match', executable('test-bind-match', 'tests/bind-match.c',
   include_directories : include_directories('src'), dependencies : xkbcommon_dep,

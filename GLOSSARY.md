@@ -67,3 +67,8 @@ A window told it is fullscreen while it keeps its placement and normal size. Not
 **Overview**:
 A grid showing all of a monitor's windows as equal cells. A window's placement and size mode are held for it while the overview is open, and it gets them back when the overview closes, except a tiled sized window when another window on its tag was picked.
 _Avoid_: overview state
+
+## Cursor
+
+**Cursor theme replacement**:
+A change of cursor theme or size that preserves the selected shape or client-provided cursor and whether the cursor is hidden.

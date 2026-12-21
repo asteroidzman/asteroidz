@@ -2486,10 +2486,6 @@ static bool az_avk_record_close(Monitor *m);
 struct wlr_box;
 static bool az_avk_encode_hdr_still(struct wlr_buffer *frame, Monitor *m,
 	struct wlr_box px, const char *path);
-/* Same reason: reapply_cursor_style() lives in parse_config.h and destroys the
- * xcursor manager, which every borrowed cursor pointer depends on. Defined in
- * render/az_cursor.h, included later. */
-static void az_cursor_manager_replaced(void);
 /*
  * The ONE way to select a themed cursor.
  *
@@ -2500,9 +2496,7 @@ static void az_cursor_manager_replaced(void);
  * wlroots function from compositor code is a bug.
  */
 static void az_cursor_set_xcursor(const char *name);
-/* The xcursor manager was rebuilt: re-establish the image from the new one
- * without re-selecting a shape. */
-static void az_cursor_theme_replaced(void);
+static bool az_cursor_apply_style(const char *theme, uint32_t size, int timeout_ms);
 #include "config/parse_config.h"
 _Static_assert((uint32_t)BIND_MOD_CAPS == (uint32_t)WLR_MODIFIER_CAPS,
 			   "bind_match.h ignores Caps Lock by its wlroots bit");
@@ -12236,6 +12230,7 @@ void setup(void) {
 	cursor_shape_mgr = wlr_cursor_shape_manager_v1_create(dpy, 2);
 	wl_signal_add(&cursor_shape_mgr->events.request_set_shape,
 				  &request_set_cursor_shape);
+	az_cursor_hide_ms = config.cursor_hide_timeout * 1000;
 	hide_cursor_source = wl_event_loop_add_timer(wl_display_get_event_loop(dpy),
 												 hidecursor, cursor);
 	scroller_edge_scroll_source = wl_event_loop_add_timer(
@@ -12532,8 +12527,8 @@ void overview_restore(Client *c, const Arg *arg) {
 }
 
 void handlecursoractivity(void) {
-	wl_event_source_timer_update(hide_cursor_source,
-								 config.cursor_hide_timeout * 1000);
+	if (hide_cursor_source)
+		wl_event_source_timer_update(hide_cursor_source, az_cursor_hide_ms);
 
 	if (!cursor_hidden)
 		return;

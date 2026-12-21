@@ -5326,49 +5326,6 @@ void set_xcursor_env() {
 	}
 }
 
-void reapply_cursor_style(void) {
-	if (hide_cursor_source) {
-		wl_event_source_timer_update(hide_cursor_source, 0);
-		wl_event_source_remove(hide_cursor_source);
-		hide_cursor_source = NULL;
-	}
-
-	wlr_cursor_unset_image(cursor);
-
-	wlr_cursor_set_surface(cursor, NULL, 0, 0);
-
-	if (cursor_mgr) {
-		wlr_xcursor_manager_destroy(cursor_mgr);
-		cursor_mgr = NULL;
-	}
-
-	set_xcursor_env();
-
-	cursor_mgr =
-		wlr_xcursor_manager_create(config.cursor_theme, config.cursor_size);
-	/* Every pointer the previous manager handed out died with it. Nothing may
-	 * carry one across this line -- see az_cursor_resolve_xcursor(). */
-	az_cursor_manager_replaced();
-
-	Monitor *m = NULL;
-	wl_list_for_each(m, &mons, link) {
-		wlr_xcursor_manager_load(cursor_mgr, m->wlr_output->scale);
-	}
-
-	/* Re-establish the image against the NEW manager, keeping whatever cursor
-	 * was showing. See az_cursor_theme_replaced(). */
-	az_cursor_theme_replaced();
-
-	hide_cursor_source = wl_event_loop_add_timer(wl_display_get_event_loop(dpy),
-												 hidecursor, cursor);
-	if (cursor_hidden) {
-		wlr_cursor_unset_image(cursor);
-	} else {
-		wl_event_source_timer_update(hide_cursor_source,
-									 config.cursor_hide_timeout * 1000);
-	}
-}
-
 void reapply_rootbg(void) {
 	wlr_scene_rect_set_color(root_bg, config.rootcolor);
 }
@@ -5594,7 +5551,11 @@ void config_apply_live(void) {
 	wlr_scene_set_sdr_saturation(scene, config.sdr_saturation);
 	asteroidz_text_node_set_icon_theme(config.icon_theme);
 
-	reapply_cursor_style();
+	if (az_cursor_apply_style(config.cursor_theme, config.cursor_size,
+			config.cursor_hide_timeout * 1000))
+		set_xcursor_env();
+	else
+		wlr_log(WLR_ERROR, "cursor: failed to prepare theme, keeping current cursor");
 	reapply_property();
 	reapply_rootbg();
 	reapply_keyboard();

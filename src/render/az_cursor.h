@@ -119,7 +119,7 @@ static struct az_cursor {
 	 * The durable state here is the NAME and the scale, deliberately: a
 	 * `struct wlr_xcursor *` belongs to a theme inside wlr_xcursor_manager,
 	 * and `wlr_xcursor_manager_destroy()` frees every cursor, image and pixel
-	 * buffer it owns. reapply_cursor_style() destroys and recreates that
+	 * buffer it owns. az_cursor_apply_style() destroys and recreates that
 	 * manager on ANY live config change, so a cached pointer outlives its
 	 * owner by construction. It is resolved from the current manager at the
 	 * point of use and never stored.
@@ -223,23 +223,25 @@ static bool az_cursor_force_software(void) {
  * Scale 1 is loaded unconditionally for that reason: it is what a consumer with
  * no output in hand asks for.
  */
-static float az_cursor_target_scale(void) {
-	float scale = 1.0f;
-	if (cursor_mgr != NULL) {
-		wlr_xcursor_manager_load(cursor_mgr, 1.0f);
-	}
+static bool az_cursor_load_scales(struct wlr_xcursor_manager *mgr, float *scale) {
+	*scale = 1.0f;
+	bool ok = mgr && wlr_xcursor_manager_load(mgr, *scale);
 	Monitor *m;
 	wl_list_for_each(m, &mons, link) {
-		if (m->wlr_output == NULL || !m->wlr_output->enabled) {
+		if (!m->wlr_output || !m->wlr_output->enabled)
 			continue;
-		}
-		if (cursor_mgr != NULL) {
-			wlr_xcursor_manager_load(cursor_mgr, m->wlr_output->scale);
-		}
-		if (m->wlr_output->scale > scale) {
-			scale = m->wlr_output->scale;
-		}
+		float s = m->wlr_output->scale;
+		if (!mgr || !wlr_xcursor_manager_load(mgr, s))
+			ok = false;
+		if (s > *scale)
+			*scale = s;
 	}
+	return ok;
+}
+
+static float az_cursor_target_scale(void) {
+	float scale;
+	az_cursor_load_scales(cursor_mgr, &scale);
 	return scale;
 }
 
@@ -324,9 +326,12 @@ static void az_cursor_xcursor_show(size_t index);
  * loading and was wrong.
  */
 static uint64_t az_cursor_mgr_generation = 1;
+static int az_cursor_hide_ms;
 
-static void az_cursor_manager_replaced(void) {
-	az_cursor_mgr_generation++;
+static struct wlr_xcursor *az_cursor_lookup(struct wlr_xcursor_manager *mgr,
+		const char *name, float scale) {
+	struct wlr_xcursor *xc = wlr_xcursor_manager_get_xcursor(mgr, name, scale);
+	return xc ? xc : wlr_xcursor_manager_get_xcursor(mgr, "default", scale);
 }
 
 /*
@@ -342,13 +347,7 @@ static struct wlr_xcursor *az_cursor_resolve_xcursor(void) {
 		return NULL;
 	}
 
-	struct wlr_xcursor *xc = wlr_xcursor_manager_get_xcursor(cursor_mgr,
-		az_cursor.xcursor_name, az_cursor.xcursor_scale);
-	if (xc == NULL) {
-		xc = wlr_xcursor_manager_get_xcursor(cursor_mgr, "default",
-			az_cursor.xcursor_scale);
-	}
-	return xc;
+	return az_cursor_lookup(cursor_mgr, az_cursor.xcursor_name, az_cursor.xcursor_scale);
 }
 
 static int az_cursor_xcursor_tick(void *data) {
@@ -398,9 +397,15 @@ static void az_cursor_xcursor_show(size_t index) {
 
 static void az_cursor_drop_surface(void);
 
-/* See az_cursor_set_xcursor(). */
-static void az_cursor_forget_pushed(void) {
-	az_cursor.image_pushed = false;
+static void az_cursor_start_animation(struct wlr_xcursor *xc) {
+	if (xc->image_count > 1 && az_cursor.xcursor_timer == NULL) {
+		az_cursor.xcursor_timer = wl_event_loop_add_timer(
+			wl_display_get_event_loop(dpy), az_cursor_xcursor_tick, NULL);
+	}
+	if (xc->image_count == 1 && az_cursor.xcursor_timer != NULL) {
+		wl_event_source_timer_update(az_cursor.xcursor_timer, 0);
+	}
+	az_cursor_xcursor_show(0);
 }
 
 /*
@@ -441,14 +446,7 @@ static void az_cursor_set_xcursor(const char *name) {
 
 	float scale = az_cursor_target_scale();
 	wlr_xcursor_manager_load(cursor_mgr, scale);
-	(void)0;
-	struct wlr_xcursor *xc =
-		wlr_xcursor_manager_get_xcursor(cursor_mgr, name, scale);
-	if (xc == NULL) {
-		/* Better the wrong image than an invisible pointer -- the same
-		 * fallback wlroots makes, for the same reason. */
-		xc = wlr_xcursor_manager_get_xcursor(cursor_mgr, "default", scale);
-	}
+	struct wlr_xcursor *xc = az_cursor_lookup(cursor_mgr, name, scale);
 	if (xc == NULL || xc->image_count == 0) {
 		wlr_log(WLR_DEBUG, "cursor: theme has neither '%s' nor 'default'",
 			name);
@@ -489,14 +487,7 @@ static void az_cursor_set_xcursor(const char *name) {
 	free(az_cursor.xcursor_name);
 	az_cursor.xcursor_name = strdup(name);
 
-	if (xc->image_count > 1 && az_cursor.xcursor_timer == NULL) {
-		az_cursor.xcursor_timer = wl_event_loop_add_timer(
-			wl_display_get_event_loop(dpy), az_cursor_xcursor_tick, NULL);
-	}
-	if (xc->image_count == 1 && az_cursor.xcursor_timer != NULL) {
-		wl_event_source_timer_update(az_cursor.xcursor_timer, 0);
-	}
-	az_cursor_xcursor_show(0);
+	az_cursor_start_animation(xc);
 }
 
 /* ── client surface ──────────────────────────────────────────────────────── */
@@ -643,34 +634,58 @@ static void az_cursor_show(void) {
 	}
 }
 
-/*
- * The xcursor manager was destroyed and rebuilt -- a new theme, a new size, or
- * just a live config apply.
- *
- * Two things have to happen and neither is optional. wlroots' image was
- * cleared by the caller, so something must put one back or the pointer stays
- * invisible until the next motion. And whatever is put back has to be resolved
- * from the NEW manager, because the old one's images are freed.
- *
- * What must NOT happen is a re-SELECTION. The cursor showing before a config
- * apply should still be showing after it: forcing "left_ptr" throws away the
- * client's or the compositor's current shape for no reason, which is what the
- * old wlr_cursor_set_xcursor(cursor, cursor_mgr, "left_ptr") here did. Nor is
- * a fresh selection needed to get correct pixels -- az_cursor_show() replays
- * the current source, and the xcursor branch re-resolves by name against the
- * new manager on its way through.
- */
-static void az_cursor_show(void);
+/* Prepare all fallible resources before changing
+ * either the displayed image or the timer for the current theme. */
+static bool az_cursor_apply_style(const char *theme, uint32_t size, int timeout_ms) {
+	struct wlr_xcursor_manager *next = wlr_xcursor_manager_create(theme, size);
+	if (!next)
+		return false;
 
-static void az_cursor_theme_replaced(void) {
-	/* Without this the guard in az_cursor_set_xcursor() and the early-out in
-	 * wlr_cursor_set_buffer() both think the image is already up. */
-	az_cursor_forget_pushed();
-	if (az_cursor.source == AZ_CURSOR_SOURCE_NONE) {
-		az_cursor_set_xcursor("left_ptr");
-		return;
+	float scale;
+	if (!az_cursor_load_scales(next, &scale))
+		goto fail;
+
+	struct wlr_xcursor *xc = NULL;
+	if (az_cursor.source == AZ_CURSOR_SOURCE_XCURSOR) {
+		const char *name = az_cursor.xcursor_name;
+		if (!name)
+			goto fail;
+		xc = az_cursor_lookup(next, name, scale);
+		if (!xc || !xc->image_count || !wlr_xcursor_image_get_buffer(xc->images[0]))
+			goto fail;
 	}
-	az_cursor_show();
+	struct wl_event_source *timer = wl_event_loop_add_timer(
+		wl_display_get_event_loop(dpy), hidecursor, cursor);
+	if (!timer)
+		goto fail;
+	if (!cursor_hidden && wl_event_source_timer_update(timer, timeout_ms) < 0) {
+		wl_event_source_remove(timer);
+		goto fail;
+	}
+
+	if (hide_cursor_source)
+		wl_event_source_remove(hide_cursor_source);
+	hide_cursor_source = timer;
+	az_cursor_hide_ms = timeout_ms;
+	struct wlr_xcursor_manager *old = cursor_mgr;
+	cursor_mgr = next;
+	az_cursor_mgr_generation++;
+	/* Client surfaces have no dependency on the theme. Leave their locks,
+	 * listeners and visibility alone. Release themed images before old dies. */
+	if (xc) {
+		az_cursor_set_image(NULL, 0, 0, 1.0f, false);
+		az_cursor.xcursor_scale = scale;
+		az_cursor_start_animation(xc);
+		if (cursor_hidden)
+			az_cursor_hide();
+	}
+	if (old)
+		wlr_xcursor_manager_destroy(old);
+	return true;
+
+fail:
+	wlr_xcursor_manager_destroy(next);
+	return false;
 }
 
 /* An output's scale changed, so the image chosen for the old scale may be the
